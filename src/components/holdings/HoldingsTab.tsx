@@ -18,17 +18,16 @@ import {
   getTrendBadgeStyle,
   getTrendStyle,
 } from '../../utils/format';
+import { formatShortNavDate, MARKET_META } from '../../utils/marketRules';
 import { SPRING_TACTILE } from '../common/TactileUI';
 import { FundDetailDrawer } from './FundDetailDrawer';
 import { MarketCalibrateModal } from '../market/MarketCalibrateModal';
-import type { Holding } from '../../types';
+import type { Holding, MarketType } from '../../types';
 import type { QuickActionMode } from './QuickActionSheet';
 
 interface HoldingsTabProps {
   onOpenQuickAction: (opts: { mode: QuickActionMode; fundCode?: string; accountId?: string }) => void;
 }
-
-const FUND_BADGE_COLORS = ['#111111', '#2B4C7E', '#3A6B4C', '#7C5832', '#5A4A7E'];
 
 export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) => {
   const accounts = useFundStore((s) => s.accounts);
@@ -44,10 +43,11 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   const refreshValuation = useFundStore((s) => s.refreshValuation);
   const addAccount = useFundStore((s) => s.addAccount);
 
+  const [marketFilter, setMarketFilter] = useState<'all' | MarketType>('all');
   const [selectedHoldingId, setSelectedHoldingId] = useState<string | null>(null);
   const [calibrateOpen, setCalibrateOpen] = useState(false);
 
-  const filteredHoldings = useMemo(
+  const accountHoldings = useMemo(
     () =>
       activeAccountId === 'all'
         ? holdings
@@ -55,9 +55,18 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
     [holdings, activeAccountId]
   );
 
+  // Full summary for the selected account (used for asset allocation bar)
   const summary = useMemo(
-    () => computePortfolioSummary(filteredHoldings, market, transactions),
-    [filteredHoldings, market, transactions]
+    () => computePortfolioSummary(accountHoldings, market, transactions),
+    [accountHoldings, market, transactions]
+  );
+
+  const filteredHoldings = useMemo(
+    () =>
+      marketFilter === 'all'
+        ? accountHoldings
+        : accountHoldings.filter((h) => h.marketType === marketFilter),
+    [accountHoldings, marketFilter]
   );
 
   const splitTotal = formatSplitCurrency(summary.totalAsset, settings.hideAmount);
@@ -69,6 +78,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           holding,
           metrics: computeHoldingMetrics(holding, market, transactions),
           accountName: accounts.find((a) => a.id === holding.accountId)?.name || '默认',
+          meta: MARKET_META[holding.marketType || 'a_share'],
         }))
         .sort((a, b) => b.metrics.currentMarketValue - a.metrics.currentMarketValue),
     [filteredHoldings, market, transactions, accounts]
@@ -77,6 +87,11 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   const selectedHolding = useMemo(
     () => holdings.find((h) => h.id === selectedHoldingId) || null,
     [holdings, selectedHoldingId]
+  );
+
+  const keyTickerIndices = useMemo(
+    () => (market.indices || []).filter((i) => ['ndx', 'csi300', 'hstech', 'gold'].includes(i.id)),
+    [market.indices]
   );
 
   const now = new Date();
@@ -92,16 +107,16 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
 
   return (
     <div className="pb-28 space-y-4">
-      {/* Top Bar: Dual-tone headline + circular warm gray utility buttons */}
-      <header className="px-4 pt-safe pt-5 space-y-3">
+      {/* Top Bar */}
+      <header className="px-4 pt-safe pt-6 space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="text-[11px] font-semibold text-[#8A8A86] tracking-wide mb-0.5 tabular">
-              {dateLabel} · 多平台汇总
+              {dateLabel} · 多资产多平台汇总
             </div>
             <h1 className="text-[24px] leading-tight tracking-tight">
-              <span className="text-[#8A8A86] font-medium">今日预估 </span>
-              <span className="text-[#111111] font-extrabold">纳指100收益</span>
+              <span className="text-[#8A8A86] font-medium">我的 </span>
+              <span className="text-[#111111] font-extrabold">全市场基金资产</span>
             </h1>
           </div>
 
@@ -127,7 +142,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           </div>
         </div>
 
-        {/* Account Pill Filter Row */}
+        {/* Account Pill Row */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
           {[{ id: 'all', name: '全部' }, ...accounts].map((acc) => {
             const active = activeAccountId === acc.id;
@@ -137,7 +152,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                 type="button"
                 whileTap={{ scale: 0.94 }}
                 onClick={() => setActiveAccountId(acc.id)}
-                className={`relative shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
                   active ? 'bg-[#111111] text-white' : 'bg-[#ECECE9] text-[#8A8A86]'
                 }`}
               >
@@ -158,34 +173,32 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
       </header>
 
       <div className="px-4 space-y-4">
-        {/* Hero Asset Card (Breathing tactile minimalism) */}
+        {/* Hero Asset Card */}
         <motion.section
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           transition={SPRING_TACTILE}
           className="soft-card rounded-[28px] p-5 space-y-4"
         >
-          {/* Mini NDX & USD/CNH factor strip */}
+          {/* Multi-market factor strip */}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setCalibrateOpen(true)}
-              className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F4F4F2] text-[11px] font-semibold tabular hover:bg-[#ECECE9] transition"
+              className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F4F4F2] text-[10.5px] font-semibold tabular overflow-x-auto no-scrollbar min-w-0 hover:bg-[#ECECE9] transition"
             >
-              <span className="text-[#8A8A86]">
-                NDX{' '}
-                <strong style={getTrendStyle(market.ndxChangePct)}>
-                  {formatPercent(market.ndxChangePct)}
-                </strong>
-              </span>
-              <span className="text-[#D4D4CE]">·</span>
-              <span className="text-[#8A8A86]">
-                USD/CNH{' '}
-                <strong style={getTrendStyle(market.usdCnhChangePct)}>
-                  {formatPercent(market.usdCnhChangePct)}
-                </strong>
-              </span>
-              <SlidersHorizontal className="w-3 h-3 text-[#8A8A86]" />
+              {keyTickerIndices.map((idx, i) => (
+                <React.Fragment key={idx.id}>
+                  {i > 0 && <span className="text-[#D4D4CE]">·</span>}
+                  <span className="text-[#8A8A86] whitespace-nowrap">
+                    {idx.id === 'csi300' ? '沪300' : idx.name.slice(0, 2)}{' '}
+                    <strong style={getTrendStyle(idx.changePct)}>
+                      {formatPercent(idx.changePct)}
+                    </strong>
+                  </span>
+                </React.Fragment>
+              ))}
+              <SlidersHorizontal className="w-3 h-3 text-[#8A8A86] shrink-0" />
             </button>
 
             <span
@@ -195,11 +208,11 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                   : 'bg-[#FCE89C] text-[#5C4406]'
               }`}
             >
-              {summary.status === 'updated' ? '✓ 净值已更新' : '● 估值中'}
+              {summary.status === 'updated' ? '✓ 已更新' : '● 估值中'}
             </span>
           </div>
 
-          {/* Big Hero Total Market Value with softened decimals */}
+          {/* Total Asset Display */}
           <div>
             <div className="text-xs font-medium text-[#8A8A86] mb-1">
               总持有市值 (CNY)
@@ -222,8 +235,8 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
             )}
           </div>
 
-          {/* Horizontal Bento Metric Row */}
-          <div className="grid grid-cols-3 gap-2 pt-1">
+          {/* Bento Metrics Row */}
+          <div className="grid grid-cols-3 gap-2">
             <div className="rounded-[20px] bg-[#F4F4F2] p-3">
               <div className="text-[10px] font-medium text-[#8A8A86]">今日预估</div>
               <div
@@ -261,17 +274,92 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
               <div className="text-[14px] font-extrabold text-[#C7E96E] tabular mt-1 leading-tight">
                 {settings.hideAmount ? '****' : formatPercent(summary.xirr)}
               </div>
-              <div className="text-[10px] text-white/50 mt-0.5 truncate">
-                真实复利
-              </div>
+              <div className="text-[10px] text-white/50 mt-0.5 truncate">真实复利</div>
             </div>
           </div>
+
+          {/* Multi-Asset Allocation Visualization Bar */}
+          {summary.allocation.length > 0 && (
+            <div className="pt-3 border-t border-[#EAEAE6] space-y-2.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-bold text-[#111111]">多资产占比分布</span>
+                {marketFilter !== 'all' ? (
+                  <button
+                    type="button"
+                    onClick={() => setMarketFilter('all')}
+                    className="text-[#8A8A86] underline"
+                  >
+                    显示全部
+                  </button>
+                ) : (
+                  <span className="text-[#8A8A86] text-[10px]">轻点标签筛选持仓</span>
+                )}
+              </div>
+
+              {/* Segmented rounded allocation bar */}
+              <div className="h-3 w-full rounded-full overflow-hidden flex gap-0.5 bg-[#ECECE9]">
+                {summary.allocation.map((item) => (
+                  <motion.div
+                    key={item.marketType}
+                    initial={{ width: 0 }}
+                    animate={{ width: `${Math.max(3, item.pct * 100)}%` }}
+                    transition={SPRING_TACTILE}
+                    onClick={() =>
+                      setMarketFilter((prev) =>
+                        prev === item.marketType ? 'all' : item.marketType
+                      )
+                    }
+                    className="h-full first:rounded-l-full last:rounded-r-full cursor-pointer"
+                    style={{
+                      backgroundColor: item.color,
+                      opacity: marketFilter === 'all' || marketFilter === item.marketType ? 1 : 0.25,
+                    }}
+                    title={`${item.label} ${(item.pct * 100).toFixed(1)}%`}
+                  />
+                ))}
+              </div>
+
+              {/* Allocation legend pills */}
+              <div className="flex flex-wrap gap-1.5">
+                {summary.allocation.map((item) => {
+                  const active = marketFilter === item.marketType;
+                  return (
+                    <button
+                      key={item.marketType}
+                      type="button"
+                      onClick={() =>
+                        setMarketFilter((prev) =>
+                          prev === item.marketType ? 'all' : item.marketType
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold tabular transition ${
+                        active
+                          ? 'bg-[#111111] text-white'
+                          : 'bg-[#F4F4F2] text-[#111111]'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      <span>{MARKET_META[item.marketType].shortLabel}</span>
+                      <span className={active ? 'text-[#C7E96E]' : 'text-[#8A8A86]'}>
+                        {(item.pct * 100).toFixed(1)}%
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </motion.section>
 
         {/* Holdings Section Header */}
         <div className="flex items-center justify-between px-1">
           <h2 className="text-[15px] tracking-tight">
-            <span className="text-[#8A8A86] font-medium">我的持仓 </span>
+            <span className="text-[#8A8A86] font-medium">
+              {marketFilter === 'all' ? '我的持仓 ' : `${MARKET_META[marketFilter].label} `}
+            </span>
             <span className="text-[#111111] font-bold tabular">({rows.length})</span>
           </h2>
           <span className="text-[11px] text-[#8A8A86] tabular">更新于 {market.lastUpdated}</span>
@@ -280,8 +368,8 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
         {/* Independent Soft Tactile Holding Cards */}
         {rows.length === 0 ? (
           <div className="soft-card rounded-[24px] py-12 px-4 text-center">
-            <p className="text-sm font-semibold text-[#111111] mb-1">暂无纳指100持仓</p>
-            <p className="text-xs text-[#8A8A86] mb-4">点击底部中央黑色 + 号极速记一笔</p>
+            <p className="text-sm font-semibold text-[#111111] mb-1">暂无对应市场持仓</p>
+            <p className="text-xs text-[#8A8A86] mb-4">点击底部中央黑色 + 号记一笔或批量截图导入</p>
             <button
               type="button"
               onClick={() => onOpenQuickAction({ mode: 'buy' })}
@@ -292,8 +380,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           </div>
         ) : (
           <div className="space-y-2.5">
-            {rows.map(({ holding, metrics, accountName }, idx) => {
-              const badgeColor = FUND_BADGE_COLORS[idx % FUND_BADGE_COLORS.length];
+            {rows.map(({ holding, metrics, accountName, meta }, idx) => {
               const shortTitle = holding.fundName
                 .replace('ETF联接', '')
                 .replace('(QDII-LOF)', '')
@@ -304,18 +391,22 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                   type="button"
                   initial={{ opacity: 0, y: 14 }}
                   animate={{ opacity: 1, y: 0 }}
-                  transition={{ ...SPRING_TACTILE, delay: Math.min(idx * 0.05, 0.25) }}
+                  transition={{ ...SPRING_TACTILE, delay: Math.min(idx * 0.04, 0.24) }}
                   whileTap={{ scale: 0.98 }}
                   onClick={() => setSelectedHoldingId(holding.id)}
                   className="soft-card w-full rounded-[24px] p-4 flex items-center justify-between gap-3 text-left transition-shadow hover:shadow-[0_6px_20px_rgba(17,17,17,0.05)]"
                 >
-                  {/* Left: Circular icon + name + code/account pill */}
+                  {/* Left: Market-colored icon + name + code/navDate/rule */}
                   <div className="flex items-center gap-3 min-w-0 flex-1">
                     <div
-                      className="w-10 h-10 rounded-full flex items-center justify-center text-white shrink-0 font-bold text-xs"
-                      style={{ backgroundColor: badgeColor }}
+                      className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-extrabold text-[11px]"
+                      style={{ backgroundColor: meta.color, color: holding.marketType === 'qdii_us' ? '#C7E96E' : '#FFFFFF' }}
                     >
-                      {idx === 0 ? <TrendingUp className="w-4.5 h-4.5 text-[#C7E96E]" /> : shortTitle.slice(0, 2)}
+                      {holding.marketType === 'qdii_us' ? (
+                        <TrendingUp className="w-4.5 h-4.5" />
+                      ) : (
+                        meta.shortLabel
+                      )}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1">
@@ -324,38 +415,32 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                         </span>
                         <ChevronRight className="w-3.5 h-3.5 text-[#B0B0AA] shrink-0" />
                       </div>
-                      <div className="flex items-center flex-wrap gap-1.5 mt-1">
-                        <span className="text-[11px] text-[#8A8A86] tabular">
+                      <div className="flex items-center flex-wrap gap-1 mt-1">
+                        <span className="text-[10.5px] text-[#8A8A86] tabular">
                           {holding.fundCode} · {accountName}
+                        </span>
+                        <span
+                          className="text-[9.5px] px-1.5 py-[1px] rounded-full font-bold tabular"
+                          style={{ backgroundColor: meta.softBg, color: meta.inkColor }}
+                        >
+                          {meta.confirmLagDays === 0 ? 'T日' : 'T+1'} · {formatShortNavDate(holding.navDate)}
                         </span>
                         {metrics.pendingAmount > 0 && (
                           <span className="text-[9.5px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
                             在途
                           </span>
                         )}
-                        <span
-                          className={`text-[9.5px] px-1.5 py-[1px] rounded-full font-bold ${
-                            holding.navStatus === 'updated'
-                              ? 'bg-[#EAF6C9] text-[#1D3B0A]'
-                              : 'bg-[#ECECE9] text-[#8A8A86]'
-                          }`}
-                        >
-                          {holding.navStatus === 'updated' ? '已更新' : '估'}
-                        </span>
                       </div>
                     </div>
                   </div>
 
-                  {/* Right: Holding value + today change pill */}
+                  {/* Right: Market value + today profit */}
                   <div className="text-right shrink-0 tabular">
                     <div className="text-[15px] font-extrabold text-[#111111]">
                       ¥{formatCurrency(metrics.currentMarketValue, settings.hideAmount)}
                     </div>
                     <div className="flex items-center justify-end gap-1.5 mt-1">
-                      <span
-                        className="text-[11px] font-bold"
-                        style={getTrendStyle(metrics.todayProfit)}
-                      >
+                      <span className="text-[11px] font-bold" style={getTrendStyle(metrics.todayProfit)}>
                         {formatCurrency(metrics.todayProfit, settings.hideAmount, true)}
                       </span>
                       <span
@@ -373,11 +458,11 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
         )}
 
         <p className="text-[10px] text-center text-[#B0B0AA] pt-1">
-          本地优先记录工具 · 数据存留设备 LocalStorage · 非真实交易
+          本地优先多资产记录工具 · 数据存留设备 LocalStorage · 非真实交易
         </p>
       </div>
 
-      {/* Holding Detail Bottom Sheet */}
+      {/* Holding Detail Sheet */}
       <FundDetailDrawer
         holding={selectedHolding}
         onClose={() => setSelectedHoldingId(null)}
@@ -389,7 +474,6 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
         }
       />
 
-      {/* Intraday Calibration Modal */}
       <MarketCalibrateModal open={calibrateOpen} onClose={() => setCalibrateOpen(false)} />
     </div>
   );

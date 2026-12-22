@@ -247,7 +247,7 @@ export const ToolsTab: React.FC = () => {
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[#111111] truncate">{tx.fundName}</div>
                     <div className="text-[10px] text-[#5C4406] tabular mt-0.5">
-                      {tx.date} · ¥{tx.amount.toFixed(2)}
+                      {tx.date} · ¥{tx.amount.toFixed(2)} {tx.confirmDate ? `· 预计${tx.confirmDate.slice(5)}确认` : ''}
                     </div>
                   </div>
                   <button

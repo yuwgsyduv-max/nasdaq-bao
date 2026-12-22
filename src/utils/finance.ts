@@ -1,12 +1,15 @@
 import type {
+  AssetAllocationItem,
   CashFlow,
   Holding,
   HoldingMetrics,
   MarketSnapshot,
+  MarketType,
   NavStatus,
   PortfolioSummary,
   Transaction,
 } from '../types';
+import { MARKET_META, MARKET_ORDER } from './marketRules';
 
 /**
  * Compute QDII estimated daily change percentage from Nasdaq-100 and USD/CNH moves.
@@ -100,6 +103,33 @@ export function daysBetween(fromDateStr: string | null, toDate: Date = new Date(
 }
 
 /**
+ * Resolve the intraday estimated change % for ANY fund based on its marketType and benchmark index.
+ * - qdii_us: (1 + benchmark) * (1 + usdCnh) - 1, scaled by beta
+ * - hk: (1 + benchmark) * (1 + usdCnh * 0.45) - 1, scaled by beta
+ * - a_share / gold / bond: benchmark * beta
+ */
+export function calculateHoldingEstimatedChange(
+  holding: Pick<Holding, 'marketType' | 'benchmarkId' | 'trackingBeta'>,
+  market: MarketSnapshot
+): number {
+  const meta = MARKET_META[holding.marketType] || MARKET_META.a_share;
+  const benchId = holding.benchmarkId || meta.defaultBenchmarkId;
+  const indexQuote = market.indices?.find((i) => i.id === benchId);
+  const beta = Number.isFinite(holding.trackingBeta) && holding.trackingBeta > 0 ? holding.trackingBeta : 1;
+
+  if (holding.marketType === 'qdii_us') {
+    const base = indexQuote ? indexQuote.changePct : market.ndxChangePct;
+    return calculateQdiiEstimatedChange(base, market.usdCnhChangePct, beta);
+  }
+  if (holding.marketType === 'hk') {
+    const base = indexQuote ? indexQuote.changePct : 0;
+    return calculateQdiiEstimatedChange(base, market.usdCnhChangePct * 0.45, beta);
+  }
+  const base = indexQuote ? indexQuote.changePct : 0;
+  return base * beta;
+}
+
+/**
  * Compute all derived live valuation metrics for a single holding.
  */
 export function computeHoldingMetrics(
@@ -115,11 +145,7 @@ export function computeHoldingMetrics(
   const yesterdayMarketValue = safeShares * yesterdayNav;
   const latestMarketValue = safeShares * latestNav;
 
-  const estimatedChangePct = calculateQdiiEstimatedChange(
-    market.ndxChangePct,
-    market.usdCnhChangePct,
-    holding.trackingBeta
-  );
+  const estimatedChangePct = calculateHoldingEstimatedChange(holding, market);
 
   let todayProfit = 0;
   let todayProfitPct = 0;
@@ -183,8 +209,11 @@ export function computePortfolioSummary(
   let realizedProfit = 0;
   let allUpdated = holdings.length > 0;
 
+  const groupValueMap = new Map<MarketType, { value: number; count: number }>();
+
   for (const h of holdings) {
     const m = computeHoldingMetrics(h, market, transactions);
+    const mt: MarketType = h.marketType || 'a_share';
     confirmedMarketValue += m.currentMarketValue;
     pendingAmount += m.pendingAmount;
     totalCostBasis += Math.max(0, h.costBasis);
@@ -194,6 +223,12 @@ export function computePortfolioSummary(
     if (h.navStatus !== 'updated') {
       allUpdated = false;
     }
+
+    const prev = groupValueMap.get(mt) || { value: 0, count: 0 };
+    groupValueMap.set(mt, {
+      value: prev.value + m.currentMarketValue + m.pendingAmount,
+      count: prev.count + 1,
+    });
   }
 
   const totalAsset = confirmedMarketValue + pendingAmount;
@@ -202,6 +237,23 @@ export function computePortfolioSummary(
   const todayProfitPct = yesterdayTotalMv > 0 ? todayProfit / yesterdayTotalMv : 0;
   const totalProfit = holdingProfit + realizedProfit;
   const status: NavStatus = allUpdated ? 'updated' : 'estimated';
+
+  const allocation: AssetAllocationItem[] = MARKET_ORDER
+    .map((mt) => {
+      const entry = groupValueMap.get(mt);
+      if (!entry || entry.value <= 0) return null;
+      const meta = MARKET_META[mt];
+      return {
+        marketType: mt,
+        label: meta.label,
+        color: meta.color,
+        value: roundTo(entry.value, 2),
+        pct: totalAsset > 0 ? entry.value / totalAsset : 0,
+        count: entry.count,
+      };
+    })
+    .filter((item): item is AssetAllocationItem => item !== null)
+    .sort((a, b) => b.value - a.value);
 
   // Compute XIRR from transactions belonging to these holdings
   const holdingIds = new Set(holdings.map((h) => h.id));
@@ -246,6 +298,7 @@ export function computePortfolioSummary(
     totalProfit,
     xirr,
     status,
+    allocation,
   };
 }
 

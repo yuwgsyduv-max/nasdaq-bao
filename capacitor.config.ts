@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.nasdaqbao.app',
-  appName: '纳指宝',
+  appName: '基金宝',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

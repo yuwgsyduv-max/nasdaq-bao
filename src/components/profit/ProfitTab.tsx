@@ -453,7 +453,7 @@ export const ProfitTab: React.FC = () => {
               {/* Smile Curve */}
               <section className="soft-card rounded-[28px] p-4">
                 <div className="mb-2.5">
-                  <h2 className="text-sm font-bold text-[#111111]">纳指100 定投微笑曲线</h2>
+                  <h2 className="text-sm font-bold text-[#111111]">多资产定投微笑曲线与成本线</h2>
                   <p className="text-[11px] text-[#8A8A86]">牛油果绿圆点为定投买点，虚线为综合成本线</p>
                 </div>
                 <div className="h-[205px] w-full">

@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { BottomDrawer } from '../common/Modal';
 import { SwipeConfirmSlider } from '../common/TactileUI';
 import { useFundStore } from '../../store/useFundStore';
-import { calculateQdiiEstimatedChange, formatDateISO } from '../../utils/finance';
+import { formatDateISO } from '../../utils/finance';
 import { formatPercent, getTrendStyle } from '../../utils/format';
+import { MARKET_META } from '../../utils/marketRules';
+import type { CoreIndexQuote } from '../../types';
 
 interface MarketCalibrateModalProps {
   open: boolean;
@@ -13,61 +15,51 @@ interface MarketCalibrateModalProps {
 export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open, onClose }) => {
   const market = useFundStore((s) => s.market);
   const holdings = useFundStore((s) => s.holdings);
-  const updateMarketManual = useFundStore((s) => s.updateMarketManual);
+  const updateIndexManual = useFundStore((s) => s.updateIndexManual);
   const settleOfficialNav = useFundStore((s) => s.settleOfficialNav);
   const settleAllOfficialByMarket = useFundStore((s) => s.settleAllOfficialByMarket);
 
   const [mode, setMode] = useState<'intraday' | 'official'>('intraday');
-  const [ndxPct, setNdxPct] = useState('');
-  const [futPct, setFutPct] = useState('');
-  const [fxPct, setFxPct] = useState('');
+  const [selectedIndexId, setSelectedIndexId] = useState<CoreIndexQuote['id']>('ndx');
+  const [indexPctInput, setIndexPctInput] = useState('1.24');
+
   const [selectedHoldingId, setSelectedHoldingId] = useState('');
   const [officialNav, setOfficialNav] = useState('');
   const [settleDate, setSettleDate] = useState(formatDateISO(new Date()));
 
   useEffect(() => {
     if (!open) return;
-    setNdxPct((market.ndxChangePct * 100).toFixed(2));
-    setFutPct((market.ndxFuturesChangePct * 100).toFixed(2));
-    setFxPct((market.usdCnhChangePct * 100).toFixed(2));
+    const targetIdx = (market.indices || []).find((i) => i.id === selectedIndexId);
+    if (targetIdx) {
+      setIndexPctInput((targetIdx.changePct * 100).toFixed(2));
+    }
     if (holdings.length > 0 && !selectedHoldingId) {
       setSelectedHoldingId(holdings[0].id);
       setOfficialNav(holdings[0].latestNav.toFixed(4));
     }
-  }, [open, market, holdings, selectedHoldingId]);
+  }, [open, market.indices, selectedIndexId, holdings, selectedHoldingId]);
 
-  const parsedNdx = parseFloat(ndxPct) / 100;
-  const parsedFx = parseFloat(fxPct) / 100;
-  const previewEst = calculateQdiiEstimatedChange(
-    Number.isFinite(parsedNdx) ? parsedNdx : 0,
-    Number.isFinite(parsedFx) ? parsedFx : 0,
-    1
-  );
-
-  const handleApplyIntraday = () => {
-    const ndx = parseFloat(ndxPct);
-    const fut = parseFloat(futPct);
-    const fx = parseFloat(fxPct);
-    updateMarketManual({
-      ndxChangePct: Number.isFinite(ndx) ? ndx / 100 : market.ndxChangePct,
-      ndxFuturesChangePct: Number.isFinite(fut) ? fut / 100 : market.ndxFuturesChangePct,
-      usdCnhChangePct: Number.isFinite(fx) ? fx / 100 : market.usdCnhChangePct,
-    });
-    onClose();
-  };
+  const activeIdx = (market.indices || []).find((i) => i.id === selectedIndexId);
+  const parsedPct = parseFloat(indexPctInput);
+  const previewDecimal = Number.isFinite(parsedPct) ? parsedPct / 100 : 0;
 
   return (
     <BottomDrawer
       open={open}
       onClose={onClose}
-      title="行情校准 / 净值结算"
-      subtitle="更新纳指与汇率因子，或录入今日官方公布净值"
+      title="全市场校准 / 净值结算"
+      subtitle="手动更新任意核心指数涨跌，或录入基金官方公布净值"
       footer={
         mode === 'intraday' ? (
           <SwipeConfirmSlider
-            label={`右滑重算估值 · ${formatPercent(previewEst)}`}
-            doneLabel="全站估值已更新"
-            onConfirm={handleApplyIntraday}
+            label={`右滑校准 ${activeIdx?.name || '指数'} · ${formatPercent(previewDecimal)}`}
+            doneLabel="全站估值已重算"
+            onConfirm={() => {
+              if (Number.isFinite(parsedPct)) {
+                updateIndexManual(selectedIndexId, parsedPct / 100);
+              }
+              onClose();
+            }}
           />
         ) : undefined
       }
@@ -80,7 +72,7 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
             mode === 'intraday' ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
           }`}
         >
-          盘中估值校准
+          指数行情校准
         </button>
         <button
           type="button"
@@ -95,46 +87,45 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
 
       {mode === 'intraday' ? (
         <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 block">
-              <span className="text-[11px] text-[#8A8A86] block mb-1">纳指100 涨跌 (%)</span>
-              <input
-                type="number"
-                step="0.01"
-                value={ndxPct}
-                onChange={(e) => setNdxPct(e.target.value)}
-                className="w-full bg-transparent text-[20px] font-bold text-[#111111] tabular focus:outline-none"
-              />
-            </label>
-            <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 block">
-              <span className="text-[11px] text-[#8A8A86] block mb-1">USD/CNH 涨跌 (%)</span>
-              <input
-                type="number"
-                step="0.01"
-                value={fxPct}
-                onChange={(e) => setFxPct(e.target.value)}
-                className="w-full bg-transparent text-[20px] font-bold text-[#111111] tabular focus:outline-none"
-              />
-            </label>
+          <div className="flex flex-wrap gap-1.5">
+            {(market.indices || []).map((idx) => {
+              const selected = idx.id === selectedIndexId;
+              return (
+                <button
+                  key={idx.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedIndexId(idx.id);
+                    setIndexPctInput((idx.changePct * 100).toFixed(2));
+                  }}
+                  className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+                    selected ? 'bg-[#111111] text-white' : 'bg-[#F4F4F2] text-[#111111]'
+                  }`}
+                >
+                  {idx.name}
+                  <span
+                    className="ml-1 tabular text-[10px]"
+                    style={selected ? { color: '#C7E96E' } : getTrendStyle(idx.changePct)}
+                  >
+                    {formatPercent(idx.changePct)}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 block">
-            <span className="text-[11px] text-[#8A8A86] block mb-1">纳指期货涨跌 (%)</span>
+            <span className="text-[11px] text-[#8A8A86] block mb-1">
+              {activeIdx?.name} ({activeIdx?.symbol}) 今日涨跌幅 (%)
+            </span>
             <input
               type="number"
               step="0.01"
-              value={futPct}
-              onChange={(e) => setFutPct(e.target.value)}
-              className="w-full bg-transparent text-[18px] font-bold text-[#111111] tabular focus:outline-none"
+              value={indexPctInput}
+              onChange={(e) => setIndexPctInput(e.target.value)}
+              className="w-full bg-transparent text-[26px] font-extrabold text-[#111111] tabular focus:outline-none"
             />
           </label>
-
-          <div className="rounded-[20px] bg-[#EAF6C9] px-4 py-3 flex items-center justify-between text-xs">
-            <span className="text-[#1D3B0A] font-medium">QDII 综合预估涨跌 (Beta=1.0)</span>
-            <span className="font-extrabold text-sm tabular" style={getTrendStyle(previewEst)}>
-              {formatPercent(previewEst)}
-            </span>
-          </div>
         </div>
       ) : (
         <div className="space-y-3">
@@ -152,7 +143,7 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
             >
               {holdings.map((h) => (
                 <option key={h.id} value={h.id}>
-                  {h.fundName} ({h.fundCode})
+                  [{MARKET_META[h.marketType].shortLabel}] {h.fundName} ({h.fundCode})
                 </option>
               ))}
             </select>
@@ -170,7 +161,7 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
               />
             </label>
             <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-2.5 block">
-              <span className="text-[11px] text-[#8A8A86] block mb-1">归属日期</span>
+              <span className="text-[11px] text-[#8A8A86] block mb-1">净值日期</span>
               <input
                 type="date"
                 value={settleDate}
@@ -206,7 +197,7 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
             }}
             className="w-full py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold disabled:opacity-45"
           >
-            按当前估算值一键结算全部持仓并写入日历
+            按当前估值一键结算全部持仓并写入日历
           </button>
         </div>
       )}

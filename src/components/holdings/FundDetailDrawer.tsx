@@ -17,6 +17,7 @@ import {
   List,
   Trash2,
   CheckCircle2,
+  Plus,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { useFundStore } from '../../store/useFundStore';
@@ -28,10 +29,12 @@ import {
   formatShares,
   getTrendStyle,
 } from '../../utils/format';
-import type { Holding } from '../../types';
+import { formatShortNavDate, MARKET_META } from '../../utils/marketRules';
+import type { Holding, MarketType, WatchlistFund } from '../../types';
 
 interface FundDetailDrawerProps {
   holding: Holding | null;
+  watchlistFund?: WatchlistFund | null;
   onClose: () => void;
   onQuickBuy: (holding: Holding) => void;
   onQuickSell: (holding: Holding) => void;
@@ -39,6 +42,7 @@ interface FundDetailDrawerProps {
 
 export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   holding,
+  watchlistFund,
   onClose,
   onQuickBuy,
   onQuickSell,
@@ -58,15 +62,47 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   const [editAvgCost, setEditAvgCost] = useState('');
   const [editLatestNav, setEditLatestNav] = useState('');
   const [editYesterdayNav, setEditYesterdayNav] = useState('');
+  const [editMarketType, setEditMarketType] = useState<MarketType>('a_share');
+
+  const isOpen = Boolean(holding || watchlistFund);
+
+  // Build synthetic Holding proxy when previewing an unheld watchlist fund
+  const subjectFund = holding || (watchlistFund
+    ? {
+        id: `watch-${watchlistFund.code}`,
+        fundCode: watchlistFund.code,
+        fundName: watchlistFund.name,
+        accountId: accounts[0]?.id || 'alipay',
+        marketType: watchlistFund.marketType,
+        benchmarkId: watchlistFund.benchmarkId,
+        shares: 0,
+        costBasis: 0,
+        avgCost: 0,
+        realizedProfit: 0,
+        yesterdayNav: watchlistFund.unitNav / (1 + (watchlistFund.dailyChangePct || 0)),
+        latestNav: watchlistFund.unitNav,
+        navDate: watchlistFund.navDate,
+        navStatus: 'updated' as const,
+        trackingBeta: watchlistFund.trackingBeta ?? 0.96,
+        defaultFeeRate: watchlistFund.defaultFeeRate ?? MARKET_META[watchlistFund.marketType].defaultFeeRate,
+        purchaseLimitText: watchlistFund.purchaseLimitText ?? '不限购',
+        lastDcaDate: null,
+        navUpdatedAt: watchlistFund.navDate,
+      }
+    : null);
 
   React.useEffect(() => {
-    if (!holding) return;
+    if (!holding) {
+      setPanel('overview');
+      return;
+    }
     setPanel('overview');
     setEditShares(holding.shares.toFixed(4));
     setEditAvgCost(holding.avgCost.toFixed(4));
     setEditLatestNav(holding.latestNav.toFixed(4));
     setEditYesterdayNav(holding.yesterdayNav.toFixed(4));
-  }, [holding]);
+    setEditMarketType(holding.marketType);
+  }, [holding, watchlistFund]);
 
   const metrics = useMemo(
     () => (holding ? computeHoldingMetrics(holding, market, transactions) : null),
@@ -80,14 +116,28 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       .sort((a, b) => (a.date < b.date ? 1 : -1));
   }, [holding, transactions]);
 
+  // Deterministic pseudo-NAV curve adapted to ANY marketType & benchmark volatility
   const chartData = useMemo(() => {
-    if (!holding || dailyHistory.length === 0) return [];
-    const baseNdx = dailyHistory[dailyHistory.length - 1]?.ndxPrice || 1;
+    if (!subjectFund || dailyHistory.length === 0) return [];
+    const slice = dailyHistory.slice(-45);
     const txByDate = new Set(
       fundTxs.filter((t) => t.type === 'dca' || t.type === 'buy').map((t) => t.date)
     );
-    return dailyHistory.slice(-45).map((rec) => {
-      const proxyNav = holding.latestNav * Math.pow(rec.ndxPrice / baseNdx, holding.trackingBeta);
+    const baseNdx = slice[slice.length - 1]?.ndxPrice || 1;
+    const volatilityScale =
+      subjectFund.marketType === 'bond'
+        ? 0.08
+        : subjectFund.marketType === 'gold'
+          ? 0.45
+          : subjectFund.marketType === 'a_share'
+            ? 0.72
+            : subjectFund.marketType === 'hk'
+              ? 1.05
+              : subjectFund.trackingBeta;
+
+    return slice.map((rec) => {
+      const ratio = rec.ndxPrice / baseNdx;
+      const proxyNav = subjectFund.latestNav * Math.pow(ratio, volatilityScale);
       return {
         date: rec.date.slice(5),
         fullDate: rec.date,
@@ -95,130 +145,188 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
         isBuy: txByDate.has(rec.date),
       };
     });
-  }, [holding, dailyHistory, fundTxs]);
+  }, [subjectFund, dailyHistory, fundTxs]);
 
-  if (!holding || !metrics) return null;
+  if (!isOpen || !subjectFund) return null;
 
-  const account = accounts.find((a) => a.id === holding.accountId);
+  const meta = MARKET_META[subjectFund.marketType || 'a_share'];
+  const account = accounts.find((a) => a.id === subjectFund.accountId);
+  const dailyChange =
+    holding && metrics
+      ? metrics.todayProfitPct
+      : watchlistFund?.dailyChangePct ?? 0;
 
   return (
     <BottomDrawer
-      open={Boolean(holding)}
+      open={isOpen}
       onClose={onClose}
-      title={holding.fundName}
-      subtitle={`${holding.fundCode} · ${account?.name || '默认账户'} · ${holding.purchaseLimitText}`}
+      title={subjectFund.fundName}
+      subtitle={`${subjectFund.fundCode} · ${meta.label} · ${meta.confirmRuleText} · 净值日期 ${formatShortNavDate(subjectFund.navDate)}`}
       fullHeight
       footer={
-        <div className="grid grid-cols-4 gap-2">
+        holding ? (
+          <div className="grid grid-cols-4 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onQuickBuy(holding);
+              }}
+              className="col-span-2 py-3 rounded-full bg-[#111111] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
+            >
+              <CalendarClock className="w-4 h-4 text-[#C7E96E]" />
+              定投打卡 / 加仓
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onQuickSell(holding);
+              }}
+              className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition"
+            >
+              <TrendingDown className="w-3.5 h-3.5" />
+              减仓
+            </button>
+            <button
+              type="button"
+              onClick={() => setPanel(panel === 'edit' ? 'overview' : 'edit')}
+              className={`py-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition ${
+                panel === 'edit' ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#ECECE9] text-[#111111]'
+              }`}
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              校正
+            </button>
+          </div>
+        ) : (
           <button
             type="button"
             onClick={() => {
               onClose();
-              onQuickBuy(holding);
+              onQuickBuy(subjectFund);
             }}
-            className="col-span-2 py-3 rounded-full bg-[#111111] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
+            className="w-full py-3.5 rounded-full bg-[#111111] text-[#C7E96E] text-sm font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
           >
-            <CalendarClock className="w-4 h-4 text-[#C7E96E]" />
-            定投打卡 / 加仓
+            <Plus className="w-4 h-4" />
+            立即定投建仓该基金
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onQuickSell(holding);
-            }}
-            className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition"
-          >
-            <TrendingDown className="w-3.5 h-3.5" />
-            减仓
-          </button>
-          <button
-            type="button"
-            onClick={() => setPanel(panel === 'edit' ? 'overview' : 'edit')}
-            className={`py-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition ${
-              panel === 'edit' ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#ECECE9] text-[#111111]'
-            }`}
-          >
-            <Pencil className="w-3.5 h-3.5" />
-            校正
-          </button>
-        </div>
+        )
       }
     >
-      {/* Hero mini summary */}
-      <div className="grid grid-cols-3 gap-2 mb-3">
-        <div className="rounded-[20px] bg-[#111111] text-white p-3">
-          <div className="text-[10px] text-white/60">持有金额</div>
-          <div className="text-sm font-bold tabular mt-1">
-            {formatCurrency(metrics.currentMarketValue, hideAmount)}
-          </div>
-        </div>
-        <div className="rounded-[20px] bg-[#F4F4F2] p-3">
-          <div className="text-[10px] text-[#8A8A86]">持有收益</div>
-          <div className="text-sm font-bold tabular mt-1" style={getTrendStyle(metrics.holdingProfit)}>
-            {formatCurrency(metrics.holdingProfit, hideAmount, true)}
-          </div>
-          <div className="text-[10px] tabular font-medium" style={getTrendStyle(metrics.holdingProfitPct)}>
-            {formatPercent(metrics.holdingProfitPct)}
-          </div>
-        </div>
-        <div className="rounded-[20px] bg-[#F4F4F2] p-3">
-          <div className="text-[10px] text-[#8A8A86]">今日{holding.navStatus === 'updated' ? '收益' : '估算'}</div>
-          <div className="text-sm font-bold tabular mt-1" style={getTrendStyle(metrics.todayProfit)}>
-            {formatCurrency(metrics.todayProfit, hideAmount, true)}
-          </div>
-          <div className="text-[10px] tabular font-medium" style={getTrendStyle(metrics.todayProfitPct)}>
-            {formatPercent(metrics.todayProfitPct)}
-          </div>
-        </div>
+      {/* Market & rule badge header */}
+      <div className="flex items-center flex-wrap gap-1.5 mb-3">
+        <span
+          className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold"
+          style={{ backgroundColor: meta.softBg, color: meta.inkColor }}
+        >
+          {meta.label}
+        </span>
+        <span className="px-2.5 py-0.5 rounded-full bg-[#F4F4F2] text-[#111111] text-[10.5px] font-semibold">
+          {meta.confirmRuleText}
+        </span>
+        {holding && (
+          <span className="px-2.5 py-0.5 rounded-full bg-[#F4F4F2] text-[#8A8A86] text-[10.5px] font-medium">
+            {account?.name || '默认账户'}
+          </span>
+        )}
       </div>
 
-      {/* Specs bar */}
-      <div className="grid grid-cols-4 gap-1 py-3 px-2 rounded-[20px] bg-[#F4F4F2] mb-4 text-center">
-        <div>
-          <div className="text-[10px] text-[#8A8A86]">持仓份额</div>
-          <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
-            {formatShares(holding.shares, hideAmount)}
+      {/* Hero summary row */}
+      {holding && metrics ? (
+        <>
+          <div className="grid grid-cols-3 gap-2 mb-3">
+            <div className="rounded-[20px] bg-[#111111] text-white p-3">
+              <div className="text-[10px] text-white/60">持有金额</div>
+              <div className="text-sm font-bold tabular mt-1">
+                {formatCurrency(metrics.currentMarketValue, hideAmount)}
+              </div>
+            </div>
+            <div className="rounded-[20px] bg-[#F4F4F2] p-3">
+              <div className="text-[10px] text-[#8A8A86]">持有收益</div>
+              <div className="text-sm font-bold tabular mt-1" style={getTrendStyle(metrics.holdingProfit)}>
+                {formatCurrency(metrics.holdingProfit, hideAmount, true)}
+              </div>
+              <div className="text-[10px] tabular font-medium" style={getTrendStyle(metrics.holdingProfitPct)}>
+                {formatPercent(metrics.holdingProfitPct)}
+              </div>
+            </div>
+            <div className="rounded-[20px] bg-[#F4F4F2] p-3">
+              <div className="text-[10px] text-[#8A8A86]">今日{holding.navStatus === 'updated' ? '收益' : '估算'}</div>
+              <div className="text-sm font-bold tabular mt-1" style={getTrendStyle(metrics.todayProfit)}>
+                {formatCurrency(metrics.todayProfit, hideAmount, true)}
+              </div>
+              <div className="text-[10px] tabular font-medium" style={getTrendStyle(metrics.todayProfitPct)}>
+                {formatPercent(metrics.todayProfitPct)}
+              </div>
+            </div>
           </div>
-        </div>
-        <div>
-          <div className="text-[10px] text-[#8A8A86]">持仓均价</div>
-          <div className="text-xs font-bold text-[#111111] tabular mt-0.5">{formatNav(holding.avgCost)}</div>
-        </div>
-        <div>
-          <div className="text-[10px] text-[#8A8A86]">最新净值</div>
-          <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
-            {formatNav(metrics.estimatedNav)}
-          </div>
-        </div>
-        <div>
-          <div className="text-[10px] text-[#8A8A86]">距上次定投</div>
-          <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
-            {metrics.daysSinceLastDca !== null ? `${metrics.daysSinceLastDca}天` : '--'}
-          </div>
-        </div>
-      </div>
 
-      {/* Segmented switcher */}
-      <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#ECECE9] mb-4">
-        {[
-          { id: 'overview' as const, label: '走势曲线', icon: TrendingUp },
-          { id: 'txs' as const, label: `明细 (${fundTxs.length})`, icon: List },
-          { id: 'edit' as const, label: '修改持仓', icon: Pencil },
-        ].map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setPanel(id)}
-            className={`py-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
-              panel === id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
-            }`}
-          >
-            <Icon className="w-3 h-3" />
-            {label}
-          </button>
-        ))}
-      </div>
+          <div className="grid grid-cols-4 gap-1 py-3 px-2 rounded-[20px] bg-[#F4F4F2] mb-4 text-center">
+            <div>
+              <div className="text-[10px] text-[#8A8A86]">持仓份额</div>
+              <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
+                {formatShares(holding.shares, hideAmount)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-[#8A8A86]">持仓均价</div>
+              <div className="text-xs font-bold text-[#111111] tabular mt-0.5">{formatNav(holding.avgCost)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] text-[#8A8A86]">最新净值</div>
+              <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
+                {formatNav(metrics.estimatedNav)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-[#8A8A86]">距上次定投</div>
+              <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
+                {metrics.daysSinceLastDca !== null ? `${metrics.daysSinceLastDca}天` : '--'}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#ECECE9] mb-4">
+            {[
+              { id: 'overview' as const, label: '走势曲线', icon: TrendingUp },
+              { id: 'txs' as const, label: `明细 (${fundTxs.length})`, icon: List },
+              { id: 'edit' as const, label: '修改持仓', icon: Pencil },
+            ].map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPanel(id)}
+                className={`py-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                  panel === id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                {label}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <div className="grid grid-cols-3 gap-2 mb-4">
+          <div className="rounded-[20px] bg-[#111111] text-white p-3">
+            <div className="text-[10px] text-white/60">单位净值</div>
+            <div className="text-base font-extrabold tabular mt-0.5">{formatNav(subjectFund.latestNav)}</div>
+          </div>
+          <div className="rounded-[20px] bg-[#F4F4F2] p-3">
+            <div className="text-[10px] text-[#8A8A86]">日涨跌幅</div>
+            <div className="text-base font-extrabold tabular mt-0.5" style={getTrendStyle(dailyChange)}>
+              {formatPercent(dailyChange)}
+            </div>
+          </div>
+          <div className="rounded-[20px] bg-[#F4F4F2] p-3">
+            <div className="text-[10px] text-[#8A8A86]">净值日期</div>
+            <div className="text-xs font-bold text-[#111111] tabular mt-1">
+              {subjectFund.navDate}
+            </div>
+          </div>
+        </div>
+      )}
 
       {panel === 'overview' && (
         <div className="space-y-3">
@@ -248,60 +356,71 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                     fontSize: '12px',
                     boxShadow: '0 8px 24px rgba(0,0,0,0.08)',
                   }}
-                  formatter={(val: number) => [val.toFixed(4), '净值']}
+                  formatter={(val: number) => [val.toFixed(4), '单位净值']}
                 />
-                <ReferenceLine
-                  y={holding.avgCost}
-                  stroke="#111111"
-                  strokeDasharray="4 4"
-                  strokeWidth={1.5}
-                />
+                {holding && holding.avgCost > 0 && (
+                  <ReferenceLine
+                    y={holding.avgCost}
+                    stroke="#111111"
+                    strokeDasharray="4 4"
+                    strokeWidth={1.5}
+                  />
+                )}
                 <Line type="monotone" dataKey="nav" stroke="#111111" strokeWidth={2.2} dot={false} />
-                {chartData
-                  .filter((d) => d.isBuy)
-                  .map((d) => (
-                    <ReferenceDot
-                      key={d.fullDate}
-                      x={d.date}
-                      y={d.nav}
-                      r={4}
-                      fill="#C7E96E"
-                      stroke="#111111"
-                      strokeWidth={1.5}
-                    />
-                  ))}
+                {holding &&
+                  chartData
+                    .filter((d) => d.isBuy)
+                    .map((d) => (
+                      <ReferenceDot
+                        key={d.fullDate}
+                        x={d.date}
+                        y={d.nav}
+                        r={4}
+                        fill="#C7E96E"
+                        stroke="#111111"
+                        strokeWidth={1.5}
+                      />
+                    ))}
               </LineChart>
             </ResponsiveContainer>
           </div>
           <div className="flex items-center justify-between text-[11px] text-[#8A8A86] px-1">
             <span className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2.5 h-0.5 bg-[#111111] inline-block" /> 成本虚线
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-[#C7E96E] border border-[#111111] inline-block" /> 买点
-              </span>
+              {holding ? (
+                <>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-0.5 bg-[#111111] inline-block" /> 成本均价线
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-[#C7E96E] border border-[#111111] inline-block" /> 买入点
+                  </span>
+                </>
+              ) : (
+                <span>暂未持有该基金，建仓后自动叠加成本线与买点</span>
+              )}
             </span>
-            <span>更新于 {holding.navUpdatedAt || formatDateISO(new Date())}</span>
+            <span className="tabular">{subjectFund.navDate || formatDateISO(new Date())}</span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (window.confirm(`确认删除「${holding.fundName}」及其全部流水？`)) {
-                deleteHolding(holding.id);
-                onClose();
-              }
-            }}
-            className="w-full py-2.5 rounded-full bg-[#FCE8E8] text-[#B32626] text-xs font-semibold flex items-center justify-center gap-1.5"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            删除该持仓
-          </button>
+          {holding && (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm(`确认删除「${holding.fundName}」及其全部流水？`)) {
+                  deleteHolding(holding.id);
+                  onClose();
+                }
+              }}
+              className="w-full py-2.5 rounded-full bg-[#FCE8E8] text-[#B32626] text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              删除该持仓
+            </button>
+          )}
         </div>
       )}
 
-      {panel === 'edit' && (
+      {panel === 'edit' && holding && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -311,11 +430,26 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
               avgCost: parseFloat(editAvgCost) || 0,
               latestNav: parseFloat(editLatestNav) || holding.latestNav,
               yesterdayNav: parseFloat(editYesterdayNav) || holding.yesterdayNav,
+              marketType: editMarketType,
             });
             setPanel('overview');
           }}
           className="space-y-3"
         >
+          <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 block">
+            <span className="text-[10px] text-[#8A8A86] block">市场分类 (影响确认规则与资产占比)</span>
+            <select
+              value={editMarketType}
+              onChange={(e) => setEditMarketType(e.target.value as MarketType)}
+              className="w-full bg-transparent text-sm font-bold text-[#111111] mt-0.5 focus:outline-none"
+            >
+              <option value="qdii_us">美股/QDII（T+1确认）</option>
+              <option value="a_share">A股（T日确认）</option>
+              <option value="hk">港股（T+1确认）</option>
+              <option value="gold">黄金（T日确认）</option>
+              <option value="bond">债券（T日确认）</option>
+            </select>
+          </label>
           <div className="grid grid-cols-2 gap-2.5">
             <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 block">
               <span className="text-[10px] text-[#8A8A86] block">持仓份额</span>
@@ -367,7 +501,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
         </form>
       )}
 
-      {panel === 'txs' && (
+      {panel === 'txs' && holding && (
         <div className="space-y-2">
           {fundTxs.length === 0 ? (
             <div className="text-xs text-[#8A8A86] text-center py-6">暂无交易记录</div>
@@ -384,7 +518,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                     </span>
                     {tx.status === 'pending' && (
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#FCE89C] text-[#5C4406] font-semibold">
-                        在途
+                        在途 · 预计{formatShortNavDate(tx.confirmDate)}确认
                       </span>
                     )}
                     <span className="text-xs font-semibold text-[#111111] tabular">{tx.date}</span>
