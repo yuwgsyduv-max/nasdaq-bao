@@ -8,6 +8,7 @@ import type {
   DailyHistoryRecord,
   ExportPayload,
   Holding,
+  MarketDebugLog,
   MarketSnapshot,
   MarketType,
   OcrParsedItem,
@@ -27,13 +28,12 @@ import {
 } from '../utils/finance';
 import {
   createDemoDataset,
-  DEFAULT_CORE_INDICES,
   DEFAULT_WATCHLIST,
   FUND_PRESETS,
 } from '../utils/demoData';
 import {
-  fetchFundNavQuote,
   fetchLatestMarketSnapshot,
+  fetchOfficialFundNav,
   getLatestWeekdayISO,
   type FundSearchResult,
 } from '../services/marketApi';
@@ -60,6 +60,10 @@ interface FundStoreState {
   activeTab: TabId;
   activeAccountId: string;
   isRefreshing: boolean;
+  isNavRefreshing: boolean;
+  marketError: string | null;
+  navError: string | null;
+  debugLogs: MarketDebugLog[];
   toast: ToastState | null;
 
   // Navigation & UI
@@ -84,7 +88,8 @@ interface FundStoreState {
   refreshWatchlistItem: (code: string) => Promise<void>;
 
   // Market & Refresh
-  refreshValuation: () => Promise<void>;
+  refreshValuation: (options?: { silent?: boolean }) => Promise<void>;
+  refreshOfficialNavs: () => Promise<void>;
   updateMarketManual: (
     patch: Partial<Pick<MarketSnapshot, 'ndxChangePct' | 'ndxFuturesChangePct' | 'usdCnhChangePct' | 'ndxPrice' | 'usdCnhPrice'>>
   ) => void;
@@ -209,6 +214,10 @@ export const useFundStore = create<FundStoreState>()(
       activeTab: 'holdings',
       activeAccountId: 'all',
       isRefreshing: false,
+      isNavRefreshing: false,
+      marketError: null,
+      navError: null,
+      debugLogs: [],
       toast: null,
 
       setActiveTab: (tab) => set({ activeTab: tab }),
@@ -281,10 +290,10 @@ export const useFundStore = create<FundStoreState>()(
           defaultFeeRate: item.defaultFeeRate,
           trackingBeta: item.trackingBeta,
           addedAt: formatDateISO(new Date()),
+          source: item.source === 'preset' ? 'preset' : 'search',
         };
         set((s) => ({ watchlist: [entry, ...s.watchlist] }));
         get().showToast(`已添加自选「${item.shortName}」`);
-        // Try silent live quote enrichment via Eastmoney JSONP
         void get().refreshWatchlistItem(item.code);
       },
 
@@ -294,27 +303,172 @@ export const useFundStore = create<FundStoreState>()(
       },
 
       refreshWatchlistItem: async (code) => {
-        const quote = await fetchFundNavQuote(code);
-        if (!quote) return;
+        try {
+          const quote = await fetchOfficialFundNav(code);
+          set((s) => ({
+            watchlist: s.watchlist.map((w) =>
+              w.code === code
+                ? {
+                    ...w,
+                    unitNav: quote.unitNav,
+                    prevNav: quote.prevUnitNav,
+                    navDate: quote.navDate,
+                    dailyChangePct: quote.dailyChangePct,
+                    source: 'lsjz',
+                    navError: undefined,
+                  }
+                : w
+            ),
+            holdings: s.holdings.map((h) =>
+              h.fundCode === code
+                ? {
+                    ...h,
+                    latestNav: quote.unitNav,
+                    yesterdayNav: quote.prevUnitNav,
+                    navDate: quote.navDate,
+                    navStatus: 'updated',
+                    navSource: 'lsjz',
+                    navError: undefined,
+                    navUpdatedAt: `${quote.navDate} 官方DWJZ`,
+                  }
+                : h
+            ),
+            debugLogs: [quote.log, ...s.debugLogs].slice(0, 40),
+          }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '官方净值拉取失败';
+          set((s) => ({
+            watchlist: s.watchlist.map((w) => (w.code === code ? { ...w, navError: msg } : w)),
+            holdings: s.holdings.map((h) => (h.fundCode === code ? { ...h, navError: msg } : h)),
+          }));
+        }
+      },
+
+      refreshOfficialNavs: async () => {
+        if (get().isNavRefreshing) return;
+        const codes = Array.from(
+          new Set(
+            [...get().holdings.map((h) => h.fundCode), ...get().watchlist.map((w) => w.code)].filter(
+              (c) => /^\d{6}$/.test(c)
+            )
+          )
+        );
+        if (codes.length === 0) return;
+
+        set({ isNavRefreshing: true, navError: null });
+        const settled = await Promise.allSettled(codes.map((code) => fetchOfficialFundNav(code)));
+
+        const successMap = new Map<string, Awaited<ReturnType<typeof fetchOfficialFundNav>>>();
+        const failMap = new Map<string, string>();
+        const newLogs: MarketDebugLog[] = [];
+
+        settled.forEach((res, idx) => {
+          const code = codes[idx];
+          if (res.status === 'fulfilled') {
+            successMap.set(code, res.value);
+            newLogs.push(res.value.log);
+          } else {
+            failMap.set(code, res.reason instanceof Error ? res.reason.message : '官方净值拉取失败');
+          }
+        });
+
         set((s) => ({
-          watchlist: s.watchlist.map((w) =>
-            w.code === code
-              ? { ...w, unitNav: quote.unitNav, navDate: quote.navDate, dailyChangePct: quote.dailyChangePct }
-              : w
-          ),
+          isNavRefreshing: false,
+          holdings: s.holdings.map((h) => {
+            const ok = successMap.get(h.fundCode);
+            if (ok) {
+              return {
+                ...h,
+                latestNav: ok.unitNav,
+                yesterdayNav: ok.prevUnitNav,
+                navDate: ok.navDate,
+                navStatus: 'updated',
+                navSource: 'lsjz',
+                navError: undefined,
+                navUpdatedAt: `${ok.navDate} 官方DWJZ`,
+              };
+            }
+            const failMsg = failMap.get(h.fundCode);
+            return failMsg ? { ...h, navError: failMsg } : h;
+          }),
+          watchlist: s.watchlist.map((w) => {
+            const ok = successMap.get(w.code);
+            if (ok) {
+              return {
+                ...w,
+                unitNav: ok.unitNav,
+                prevNav: ok.prevUnitNav,
+                navDate: ok.navDate,
+                dailyChangePct: ok.dailyChangePct,
+                source: 'lsjz',
+                navError: undefined,
+              };
+            }
+            const failMsg = failMap.get(w.code);
+            return failMsg ? { ...w, navError: failMsg } : w;
+          }),
+          navError:
+            failMap.size > 0
+              ? `有 ${failMap.size}/${codes.length} 只基金官方净值(lsjz)拉取失败，请重试`
+              : null,
+          debugLogs: [...newLogs, ...s.debugLogs].slice(0, 40),
         }));
       },
 
-      refreshValuation: async () => {
+      refreshValuation: async (options) => {
         if (get().isRefreshing) return;
-        set({ isRefreshing: true });
+        const silent = Boolean(options?.silent);
+        set({ isRefreshing: true, marketError: null });
+
+        const navPromise = get().refreshOfficialNavs();
+
         try {
           const next = await fetchLatestMarketSnapshot(get().market);
-          set({ market: next, isRefreshing: false });
-          get().showToast(`全市场行情已刷新 (${next.lastUpdated})`, 'info');
-        } catch {
-          set({ isRefreshing: false });
-          get().showToast('刷新失败，请稍后重试', 'error');
+          await navPromise;
+          const navErr = get().navError;
+          set((s) => ({
+            market: next,
+            marketError: next.errorMessage || null,
+            debugLogs: [...(next.debugLogs || []), ...s.debugLogs].slice(0, 50),
+            isRefreshing: false,
+          }));
+          if (!silent) {
+            const srcLabel =
+              next.dataSource === 'eastmoney'
+                ? '东方财富'
+                : next.dataSource === 'tencent+sina'
+                  ? '腾讯+新浪'
+                  : '部分源';
+            if (next.errorMessage || navErr) {
+              get().showToast(
+                next.errorMessage || navErr || '部分行情或净值拉取失败',
+                'error'
+              );
+            } else {
+              get().showToast(`行情与官方净值已刷新 · ${srcLabel} (${next.lastUpdated})`, 'info');
+            }
+          }
+        } catch (err) {
+          await navPromise;
+          const msg = err instanceof Error ? err.message : '行情拉取失败，请检查网络后重试';
+          const errLogs =
+            err && typeof err === 'object' && 'debugLogs' in err && Array.isArray((err as { debugLogs?: MarketDebugLog[] }).debugLogs)
+              ? ((err as { debugLogs: MarketDebugLog[] }).debugLogs)
+              : [];
+          set((s) => ({
+            isRefreshing: false,
+            marketError: msg,
+            debugLogs: [...errLogs, ...s.debugLogs].slice(0, 50),
+            market: {
+              ...s.market,
+              indices: s.market.indices,
+              dataSource: 'error',
+              errorMessage: msg,
+            },
+          }));
+          if (!silent) {
+            get().showToast(`行情拉取失败：${msg.slice(0, 48)}`, 'error');
+          }
         }
       },
 
@@ -323,17 +477,17 @@ export const useFundStore = create<FundStoreState>()(
           const nextNdxChange = patch.ndxChangePct ?? s.market.ndxChangePct;
           const nextNdxPrice =
             patch.ndxPrice ??
-            (patch.ndxChangePct !== undefined
+            (patch.ndxChangePct !== undefined && s.market.ndxPrice > 0
               ? roundTo((s.market.ndxPrice / (1 + s.market.ndxChangePct)) * (1 + nextNdxChange), 2)
               : s.market.ndxPrice);
           const nextFxChange = patch.usdCnhChangePct ?? s.market.usdCnhChangePct;
           const nextFxPrice =
             patch.usdCnhPrice ??
-            (patch.usdCnhChangePct !== undefined
+            (patch.usdCnhChangePct !== undefined && s.market.usdCnhPrice > 0
               ? roundTo((s.market.usdCnhPrice / (1 + s.market.usdCnhChangePct)) * (1 + nextFxChange), 4)
               : s.market.usdCnhPrice);
 
-          const nextIndices = (s.market.indices || DEFAULT_CORE_INDICES).map((idx) => {
+          const nextIndices = (s.market.indices || []).map((idx) => {
             if (idx.id === 'ndx') {
               return { ...idx, price: nextNdxPrice, allTimeHigh: Math.max(idx.allTimeHigh, nextNdxPrice), changePct: nextNdxChange };
             }
@@ -356,17 +510,16 @@ export const useFundStore = create<FundStoreState>()(
               lastUpdated: formatShortTime(),
               dataSource: 'manual',
             },
-            holdings: s.holdings.map((h) => ({ ...h, navStatus: 'estimated' })),
           };
         });
-        get().showToast('已更新行情并重算全资产实时估值');
+        get().showToast('已手动校准指数行情');
       },
 
       updateIndexManual: (id, changePct) => {
         set((s) => {
-          const nextIndices = (s.market.indices || DEFAULT_CORE_INDICES).map((idx) => {
+          const nextIndices = (s.market.indices || []).map((idx) => {
             if (idx.id !== id) return idx;
-            const prevPrice = idx.price / (1 + idx.changePct || 1);
+            const prevPrice = idx.prevClose > 0 ? idx.prevClose : idx.price / (1 + idx.changePct || 1);
             const dec = id === 'usdcnh' ? 4 : id === 'bond' ? 3 : 2;
             const price = roundTo(prevPrice * (1 + changePct), dec);
             return { ...idx, changePct, price, allTimeHigh: Math.max(idx.allTimeHigh, price) };
@@ -384,10 +537,9 @@ export const useFundStore = create<FundStoreState>()(
               lastUpdated: formatShortTime(),
               dataSource: 'manual',
             },
-            holdings: s.holdings.map((h) => ({ ...h, navStatus: 'estimated' })),
           };
         });
-        get().showToast('已校准指数涨跌并重算相关基金估值');
+        get().showToast('已手动校准指数涨跌');
       },
 
       settleOfficialNav: ({ holdingId, todayNav, date }) => {
@@ -595,7 +747,8 @@ export const useFundStore = create<FundStoreState>()(
               yesterdayNav: roundTo(safeNav, 4),
               latestNav: roundTo(safeNav, 4),
               navDate,
-              navStatus: 'estimated',
+              navStatus: 'updated',
+              navSource: 'init',
               trackingBeta: params.trackingBeta ?? preset?.trackingBeta ?? 0.96,
               defaultFeeRate: params.feeRate ?? preset?.defaultFeeRate ?? MARKET_META[marketType].defaultFeeRate,
               purchaseLimitText: params.purchaseLimitText ?? preset?.purchaseLimitText ?? '不限购',
@@ -605,6 +758,10 @@ export const useFundStore = create<FundStoreState>()(
           }
           return { holdings: nextHoldings, transactions: [newTx, ...s.transactions] };
         });
+
+        if (/^\d{6}$/.test(params.fundCode)) {
+          void get().refreshWatchlistItem(params.fundCode);
+        }
 
         get().showToast(
           params.status === 'pending'
@@ -787,7 +944,8 @@ export const useFundStore = create<FundStoreState>()(
                   yesterdayNav: refNav,
                   latestNav: refNav,
                   navDate,
-                  navStatus: 'estimated',
+                  navStatus: 'updated',
+                  navSource: 'init',
                   trackingBeta: preset?.trackingBeta ?? 0.95,
                   defaultFeeRate: preset?.defaultFeeRate ?? MARKET_META[marketType].defaultFeeRate,
                   purchaseLimitText: preset?.purchaseLimitText ?? '不限购',
@@ -968,8 +1126,14 @@ export const useFundStore = create<FundStoreState>()(
                 ...payload.market,
                 indices:
                   Array.isArray(payload.market.indices) && payload.market.indices.length > 0
-                    ? payload.market.indices
-                    : DEFAULT_CORE_INDICES,
+                    ? payload.market.indices.filter(
+                        (idx) =>
+                          idx &&
+                          (idx.source === 'eastmoney' || idx.source === 'tencent' || idx.source === 'sina') &&
+                          Number.isFinite(idx.prevClose) &&
+                          idx.prevClose > 0
+                      )
+                    : [],
               }
             : get().market,
           dailyHistory: Array.isArray(payload.dailyHistory) ? payload.dailyHistory : [],
@@ -991,8 +1155,12 @@ export const useFundStore = create<FundStoreState>()(
           market: fresh.market,
           dailyHistory: fresh.dailyHistory,
           activeAccountId: 'all',
+          marketError: null,
+          navError: null,
+          debugLogs: [],
         });
-        get().showToast('已重置为多资产 4 个月演示数据');
+        get().showToast('已重置为多资产演示数据，正在拉取实时行情与官方净值');
+        void get().refreshValuation();
       },
 
       clearAllData: () => {
@@ -1001,8 +1169,8 @@ export const useFundStore = create<FundStoreState>()(
       },
     }),
     {
-      name: 'multi-asset-fund-bao-store-v2',
-      version: 2,
+      name: 'multi-asset-fund-bao-store-v3',
+      version: 3,
       storage: createJSONStorage(() => localStorage),
       partialize: (state) => ({
         accounts: state.accounts,
@@ -1010,7 +1178,10 @@ export const useFundStore = create<FundStoreState>()(
         watchlist: state.watchlist,
         transactions: state.transactions,
         plans: state.plans,
-        market: state.market,
+        market: {
+          ...state.market,
+          debugLogs: [], // never persist huge debug logs to localStorage
+        },
         dailyHistory: state.dailyHistory,
         settings: state.settings,
       }),
@@ -1018,12 +1189,21 @@ export const useFundStore = create<FundStoreState>()(
         const s = (persistedState || {}) as Partial<FundStoreState>;
         const holdings = Array.isArray(s.holdings) ? s.holdings.map((h) => ensureHoldingFields(h)) : initialDemo.holdings;
         const watchlist = Array.isArray(s.watchlist) && s.watchlist.length > 0 ? s.watchlist : DEFAULT_WATCHLIST;
-        const market = s.market
-          ? {
-              ...s.market,
-              indices: Array.isArray(s.market.indices) && s.market.indices.length > 0 ? s.market.indices : DEFAULT_CORE_INDICES,
-            }
-          : initialDemo.market;
+        // Drop stale cached mock quotes lacking verified prevClose / source / statusLabel
+        const validIndices = Array.isArray(s.market?.indices)
+          ? s.market.indices.filter(
+              (idx) =>
+                idx &&
+                (idx.source === 'eastmoney' || idx.source === 'tencent' || idx.source === 'sina') &&
+                Number.isFinite(idx.prevClose) &&
+                idx.prevClose > 0 &&
+                Boolean(idx.statusLabel)
+            )
+          : [];
+        const market =
+          validIndices.length > 0 && s.market
+            ? { ...s.market, indices: validIndices, debugLogs: [] }
+            : initialDemo.market;
         return {
           ...s,
           holdings,

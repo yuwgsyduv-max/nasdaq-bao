@@ -252,7 +252,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
               </div>
             </div>
             <div className="rounded-[20px] bg-[#F4F4F2] p-3">
-              <div className="text-[10px] text-[#8A8A86]">今日{holding.navStatus === 'updated' ? '收益' : '估算'}</div>
+              <div className="text-[10px] text-[#8A8A86]">最新日收益</div>
               <div className="text-sm font-bold tabular mt-1" style={getTrendStyle(metrics.todayProfit)}>
                 {formatCurrency(metrics.todayProfit, hideAmount, true)}
               </div>
@@ -274,9 +274,9 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
               <div className="text-xs font-bold text-[#111111] tabular mt-0.5">{formatNav(holding.avgCost)}</div>
             </div>
             <div>
-              <div className="text-[10px] text-[#8A8A86]">最新净值</div>
+              <div className="text-[10px] text-[#8A8A86]">单位净值</div>
               <div className="text-xs font-bold text-[#111111] tabular mt-0.5">
-                {formatNav(metrics.estimatedNav)}
+                {formatNav(holding.latestNav)}
               </div>
             </div>
             <div>

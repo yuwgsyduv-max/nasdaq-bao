@@ -186,7 +186,7 @@ export const ToolsTab: React.FC = () => {
   };
 
   return (
-    <div className="pb-28 space-y-4">
+    <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       <header className="px-4 pt-safe pt-5">
         <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5">计划 · 计算 · 备份</div>
         <h1 className="text-[24px] leading-tight tracking-tight">

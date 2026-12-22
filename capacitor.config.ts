@@ -12,6 +12,13 @@ const config: CapacitorConfig = {
     allowMixedContent: false,
     backgroundColor: '#F4F4F2',
   },
+  plugins: {
+    // We invoke CapacitorHttp.get() explicitly in marketApi.ts for deterministic
+    // HTTPS headers (Referer/User-Agent) and Base64->GBK decoding on Android.
+    CapacitorHttp: {
+      enabled: false,
+    },
+  },
 };
 
 export default config;

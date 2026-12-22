@@ -170,7 +170,7 @@ export const ProfitTab: React.FC = () => {
   const goalProgress = Math.min(1, totalInvested / ANNUAL_DCA_GOAL);
 
   return (
-    <div className="pb-28 space-y-4">
+    <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       {/* Dual-tone Header */}
       <header className="px-4 pt-safe pt-5 flex items-start justify-between gap-2">
         <div>

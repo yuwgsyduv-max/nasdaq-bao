@@ -48,7 +48,7 @@ export const ReportCardModal: React.FC<ReportCardModalProps> = ({
               <Award className="w-4.5 h-4.5" />
             </div>
             <div>
-              <div className="text-xs font-bold">纳指宝 · 定投战报</div>
+              <div className="text-xs font-bold">基金宝 · 定投战报</div>
               <div className="text-[10px] text-white/55">{monthLabel}</div>
             </div>
           </div>
@@ -64,7 +64,7 @@ export const ReportCardModal: React.FC<ReportCardModalProps> = ({
           </div>
           <div className="text-[11px] text-white/70 mt-2 tabular">
             收益率 {formatPercent(monthReturnPct)} ·{' '}
-            {beatBenchmark >= 0 ? '跑赢' : '跑输'}纳指 {formatPercent(Math.abs(beatBenchmark), false)}
+            {beatBenchmark >= 0 ? '跑赢' : '跑输'}基准 {formatPercent(Math.abs(beatBenchmark), false)}
           </div>
         </div>
 
@@ -86,7 +86,7 @@ export const ReportCardModal: React.FC<ReportCardModalProps> = ({
             <div className="text-[10px] text-white/45">微笑曲线</div>
           </div>
           <div className="border-l border-white/10 pl-3">
-            <div className="text-[10px] text-white/50">基准 NDX</div>
+            <div className="text-[10px] text-white/50">基准参考</div>
             <div className="text-base font-extrabold tabular mt-0.5">{formatPercent(benchmarkPct)}</div>
             <div className="text-[10px] text-white/45">当月涨跌</div>
           </div>

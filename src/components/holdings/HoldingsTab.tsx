@@ -37,6 +37,9 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   const settings = useFundStore((s) => s.settings);
   const activeAccountId = useFundStore((s) => s.activeAccountId);
   const isRefreshing = useFundStore((s) => s.isRefreshing);
+  const isNavRefreshing = useFundStore((s) => s.isNavRefreshing);
+  const marketError = useFundStore((s) => s.marketError);
+  const navError = useFundStore((s) => s.navError);
 
   const setActiveAccountId = useFundStore((s) => s.setActiveAccountId);
   const toggleHideAmount = useFundStore((s) => s.toggleHideAmount);
@@ -90,8 +93,13 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   );
 
   const keyTickerIndices = useMemo(
-    () => (market.indices || []).filter((i) => ['ndx', 'csi300', 'hstech', 'gold'].includes(i.id)),
+    () => (market.indices || []).filter((i) => ['ndx', 'csi300', 'hstech', 'au9999'].includes(i.id)),
     [market.indices]
+  );
+
+  const allLsjzSynced = useMemo(
+    () => accountHoldings.length > 0 && accountHoldings.every((h) => h.navSource === 'lsjz'),
+    [accountHoldings]
   );
 
   const now = new Date();
@@ -106,7 +114,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   };
 
   return (
-    <div className="pb-28 space-y-4">
+    <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       {/* Top Bar */}
       <header className="px-4 pt-safe pt-6 space-y-3">
         <div className="flex items-start justify-between gap-2">
@@ -135,9 +143,9 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
               whileTap={{ scale: 0.9 }}
               onClick={() => void refreshValuation()}
               className="w-9 h-9 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center"
-              aria-label="刷新实时估值"
+              aria-label="刷新实时行情与官方净值"
             >
-              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${isRefreshing || isNavRefreshing ? 'animate-spin' : ''}`} />
             </motion.button>
           </div>
         </div>
@@ -173,6 +181,23 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
       </header>
 
       <div className="px-4 space-y-4">
+        {/* Explicit error banner when live market or official lsjz NAV fails */}
+        {(marketError || navError) && (
+          <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+            <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
+              {marketError && <div>{marketError}</div>}
+              {navError && <div>{navError}</div>}
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshValuation()}
+              className="shrink-0 px-3 py-1 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
+            >
+              重试
+            </button>
+          </div>
+        )}
+
         {/* Hero Asset Card */}
         <motion.section
           initial={{ opacity: 0, y: 12 }}
@@ -184,38 +209,44 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => setCalibrateOpen(true)}
+              onClick={() => (keyTickerIndices.length > 0 ? setCalibrateOpen(true) : void refreshValuation())}
               className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F4F4F2] text-[10.5px] font-semibold tabular overflow-x-auto no-scrollbar min-w-0 hover:bg-[#ECECE9] transition"
             >
-              {keyTickerIndices.map((idx, i) => (
-                <React.Fragment key={idx.id}>
-                  {i > 0 && <span className="text-[#D4D4CE]">·</span>}
-                  <span className="text-[#8A8A86] whitespace-nowrap">
-                    {idx.id === 'csi300' ? '沪300' : idx.name.slice(0, 2)}{' '}
-                    <strong style={getTrendStyle(idx.changePct)}>
-                      {formatPercent(idx.changePct)}
-                    </strong>
-                  </span>
-                </React.Fragment>
-              ))}
+              {keyTickerIndices.length === 0 ? (
+                <span className="text-[#8A8A86] whitespace-nowrap">
+                  {isRefreshing ? '正在拉取实时指数...' : marketError ? '行情拉取失败 · 点击重试' : '点击拉取实时指数'}
+                </span>
+              ) : (
+                keyTickerIndices.map((idx, i) => (
+                  <React.Fragment key={idx.id}>
+                    {i > 0 && <span className="text-[#D4D4CE]">·</span>}
+                    <span className="text-[#8A8A86] whitespace-nowrap">
+                      {idx.id === 'csi300' ? '沪300' : idx.id === 'au9999' ? '沪金' : idx.name.slice(0, 2)}{' '}
+                      <strong style={getTrendStyle(idx.changePct)}>
+                        {formatPercent(idx.changePct)}
+                      </strong>
+                    </span>
+                  </React.Fragment>
+                ))
+              )}
               <SlidersHorizontal className="w-3 h-3 text-[#8A8A86] shrink-0" />
             </button>
 
             <span
               className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                summary.status === 'updated'
+                allLsjzSynced
                   ? 'bg-[#C7E96E] text-[#1D3B0A]'
                   : 'bg-[#FCE89C] text-[#5C4406]'
               }`}
             >
-              {summary.status === 'updated' ? '✓ 已更新' : '● 估值中'}
+              {allLsjzSynced ? '✓ 官方DWJZ' : isNavRefreshing ? '● 同步净值' : '● 待同步'}
             </span>
           </div>
 
           {/* Total Asset Display */}
           <div>
             <div className="text-xs font-medium text-[#8A8A86] mb-1">
-              总持有市值 (CNY)
+              总持有市值 (CNY · 按官方单位净值)
             </div>
             <div className="flex items-baseline tabular tracking-tight leading-none">
               <span className="text-[20px] font-bold text-[#8A8A86] mr-1">¥</span>
@@ -238,7 +269,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           {/* Bento Metrics Row */}
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-[20px] bg-[#F4F4F2] p-3">
-              <div className="text-[10px] font-medium text-[#8A8A86]">今日预估</div>
+              <div className="text-[10px] font-medium text-[#8A8A86]">最新日收益</div>
               <div
                 className="text-[14px] font-extrabold tabular mt-1 leading-tight"
                 style={getTrendStyle(summary.todayProfit)}
@@ -425,6 +456,16 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                         >
                           {meta.confirmLagDays === 0 ? 'T日' : 'T+1'} · {formatShortNavDate(holding.navDate)}
                         </span>
+                        {holding.navSource === 'lsjz' && (
+                          <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-bold">
+                            官方
+                          </span>
+                        )}
+                        {holding.navError && (
+                          <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE8E8] text-[#9E2A2B] font-bold">
+                            净值失败
+                          </span>
+                        )}
                         {metrics.pendingAmount > 0 && (
                           <span className="text-[9.5px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
                             在途

@@ -8,16 +8,19 @@ export const Toast: React.FC = () => {
   const toast = useFundStore((s) => s.toast);
 
   return (
-    <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[100] pointer-events-none px-4 w-full max-w-[390px] flex justify-center">
+    <div
+      className="fixed left-1/2 -translate-x-1/2 z-[100] pointer-events-none px-4 w-full max-w-[392px] flex justify-center"
+      style={{ top: 'calc(max(env(safe-area-inset-top, 0px), 34px) + 10px)' }}
+    >
       <AnimatePresence>
         {toast && (
           <motion.div
             key={toast.id}
-            initial={{ opacity: 0, y: -16, scale: 0.94 }}
+            initial={{ opacity: 0, y: -14, scale: 0.94 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -10, scale: 0.96 }}
             transition={SPRING_TACTILE}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-semibold shadow-[0_8px_24px_rgba(17,17,17,0.16)] ${
+            className={`inline-flex items-start gap-2 px-4 py-2.5 rounded-[22px] text-xs font-semibold max-w-[calc(100vw-32px)] sm:max-w-[360px] shadow-[0_10px_28px_rgba(17,17,17,0.18)] ${
               toast.type === 'success'
                 ? 'bg-[#111111] text-[#C7E96E]'
                 : toast.type === 'error'
@@ -26,13 +29,15 @@ export const Toast: React.FC = () => {
             }`}
           >
             {toast.type === 'success' ? (
-              <Check className="w-3.5 h-3.5 stroke-[2.8] shrink-0" />
+              <Check className="w-3.5 h-3.5 stroke-[2.8] shrink-0 mt-0.5" />
             ) : toast.type === 'error' ? (
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             ) : (
-              <Info className="w-3.5 h-3.5 shrink-0" />
+              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             )}
-            <span className="truncate max-w-[290px]">{toast.message}</span>
+            <span className="leading-snug whitespace-normal break-words text-left">
+              {toast.message}
+            </span>
           </motion.div>
         )}
       </AnimatePresence>

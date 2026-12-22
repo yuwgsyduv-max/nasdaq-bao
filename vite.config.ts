@@ -1,10 +1,53 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const sharedHeaders = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+};
+
+const proxyConfig = {
+  '/api/em-push2': {
+    target: 'https://push2.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-push2/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://quote.eastmoney.com/' },
+  },
+  '/api/em-fund': {
+    target: 'https://api.fund.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-fund/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://fundf10.eastmoney.com/' },
+  },
+  '/api/em-search': {
+    target: 'https://fundsuggest.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-search/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://fund.eastmoney.com/' },
+  },
+  '/api/sina-kline': {
+    target: 'https://stock2.finance.sina.com.cn',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/sina-kline/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://finance.sina.com.cn/' },
+  },
+  '/api/sina': {
+    target: 'https://hq.sinajs.cn',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/sina/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://finance.sina.com.cn/' },
+  },
+};
+
 export default defineConfig({
   plugins: [react()],
   server: {
     host: '0.0.0.0',
     port: 5173,
+    proxy: proxyConfig,
+  },
+  preview: {
+    host: '0.0.0.0',
+    port: 4173,
+    proxy: proxyConfig,
   },
 });

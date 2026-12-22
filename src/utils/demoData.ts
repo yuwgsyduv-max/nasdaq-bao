@@ -298,7 +298,7 @@ export const FUND_PRESETS: FundPreset[] = [
     shortName: '博时黄金A',
     company: '博时基金',
     marketType: 'gold',
-    benchmarkId: 'gold',
+    benchmarkId: 'au9999',
     category: '黄金',
     defaultFeeRate: 0,
     managementFee: 0.5,
@@ -317,7 +317,7 @@ export const FUND_PRESETS: FundPreset[] = [
     shortName: '华安黄金A',
     company: '华安基金',
     marketType: 'gold',
-    benchmarkId: 'gold',
+    benchmarkId: 'au9999',
     category: '黄金',
     defaultFeeRate: 0.0006,
     managementFee: 0.5,
@@ -336,7 +336,7 @@ export const FUND_PRESETS: FundPreset[] = [
     shortName: '黄金ETF',
     company: '华安基金',
     marketType: 'gold',
-    benchmarkId: 'gold',
+    benchmarkId: 'au9999',
     category: 'ETF',
     defaultFeeRate: 0.0001,
     managementFee: 0.5,
@@ -397,18 +397,8 @@ export const DEFAULT_ACCOUNTS: Account[] = [
   { id: 'licaitong', name: '理财通', color: '#07C160' },
 ];
 
-export const DEFAULT_CORE_INDICES: CoreIndexQuote[] = [
-  { id: 'ndx', symbol: 'NDX', name: '纳指100', marketType: 'qdii_us', price: 21456.8, allTimeHigh: 22140.0, changePct: 0.0124 },
-  { id: 'spx', symbol: 'SPX', name: '标普500', marketType: 'qdii_us', price: 5982.4, allTimeHigh: 6120.0, changePct: 0.0076 },
-  { id: 'usdcnh', symbol: 'USD/CNH', name: '离岸人民币', marketType: 'qdii_us', price: 7.2684, allTimeHigh: 7.365, changePct: 0.0018 },
-  { id: 'csi300', symbol: '000300', name: '沪深300', marketType: 'a_share', price: 3964.25, allTimeHigh: 4450.0, changePct: 0.0072 },
-  { id: 'chinext', symbol: '399006', name: '创业板指', marketType: 'a_share', price: 2248.6, allTimeHigh: 2680.0, changePct: 0.0118 },
-  { id: 'sse', symbol: '000001', name: '上证指数', marketType: 'a_share', price: 3368.12, allTimeHigh: 3674.4, changePct: 0.0041 },
-  { id: 'hstech', symbol: 'HSTECH', name: '恒生科技', marketType: 'hk', price: 4612.3, allTimeHigh: 5450.0, changePct: -0.0085 },
-  { id: 'hsi', symbol: 'HSI', name: '恒生指数', marketType: 'hk', price: 19986.4, allTimeHigh: 23241.0, changePct: -0.0046 },
-  { id: 'gold', symbol: 'AU9999', name: '上海金', marketType: 'gold', price: 618.45, allTimeHigh: 636.0, changePct: 0.0056, unit: '元/克' },
-  { id: 'bond', symbol: 'CBA', name: '中债国债', marketType: 'bond', price: 121.385, allTimeHigh: 121.6, changePct: 0.0008 },
-];
+// Strictly empty: never ship hardcoded fake index prices as live quotes.
+export const DEFAULT_CORE_INDICES: CoreIndexQuote[] = [];
 
 export const DEFAULT_WATCHLIST: WatchlistFund[] = [
   '270042',
@@ -461,9 +451,8 @@ export function createDemoDataset(): DemoDataset {
   const tradingDays = getRecentTradingDays(88);
   const accounts = DEFAULT_ACCOUNTS.map((a) => ({ ...a }));
 
-  // Generate multi-asset benchmark return series
+  // Generate multi-asset benchmark return series (for demo historical profit calendar only)
   let ndx = 20150;
-  let ndxAth = 22140;
   const series = tradingDays.map((date, i) => {
     const progress = i / (tradingDays.length - 1);
     let ndxDrift = 0.0012;
@@ -480,7 +469,6 @@ export function createDemoDataset(): DemoDataset {
     const bondChg = Math.max(-0.0018, Math.min(0.0022, 0.00028 + (rand() - 0.48) * 0.0012));
 
     ndx = roundTo(ndx * (1 + ndxChg), 2);
-    if (ndx > ndxAth) ndxAth = ndx;
 
     return { date, ndx, ndxChg, fxChg, csiChg, hstechChg, goldChg, bondChg };
   });
@@ -540,7 +528,7 @@ export function createDemoDataset(): DemoDataset {
       name: '博时黄金ETF联接A',
       accountId: 'alipay',
       marketType: 'gold',
-      benchmarkId: 'gold',
+      benchmarkId: 'au9999',
       beta: 0.96,
       feeRate: 0,
       limit: '不限购',
@@ -774,37 +762,32 @@ export function createDemoDataset(): DemoDataset {
       costBasis: st.costBasis,
       avgCost: st.shares > 0 ? roundTo(st.costBasis / st.shares, 4) : 0,
       realizedProfit: st.realizedProfit,
-      yesterdayNav: roundTo(st.nav, 4),
+      yesterdayNav: roundTo(st.prevNav, 4),
       latestNav: roundTo(st.nav, 4),
       navDate,
-      navStatus: 'estimated',
+      navStatus: 'updated',
+      navSource: 'init',
       trackingBeta: f.beta,
       defaultFeeRate: f.feeRate,
       purchaseLimitText: f.limit,
       lastDcaDate: st.lastDcaDate,
-      navUpdatedAt: `${navDate} ${isLag ? 'T+1' : 'T日'}`,
+      navUpdatedAt: `${navDate} 初始化(待同步官方DWJZ)`,
     };
   });
 
-  const indices: CoreIndexQuote[] = DEFAULT_CORE_INDICES.map((idx) =>
-    idx.id === 'ndx'
-      ? { ...idx, price: roundTo(lastDay.ndx * 1.0124, 2), allTimeHigh: roundTo(Math.max(ndxAth, lastDay.ndx * 1.058), 2) }
-      : { ...idx }
-  );
-
-  const ndxQuote = indices.find((i) => i.id === 'ndx')!;
-  const fxQuote = indices.find((i) => i.id === 'usdcnh')!;
-
+  // Strictly NO hardcoded fake market quotes! Live indices/FX/gold are fetched immediately on mount.
   const market: MarketSnapshot = {
-    ndxPrice: ndxQuote.price,
-    ndxAllTimeHigh: ndxQuote.allTimeHigh,
-    ndxChangePct: ndxQuote.changePct,
-    ndxFuturesChangePct: 0.0035,
-    usdCnhPrice: fxQuote.price,
-    usdCnhChangePct: fxQuote.changePct,
-    indices,
-    lastUpdated: '15:02:18',
-    dataSource: 'mock',
+    ndxPrice: 0,
+    ndxAllTimeHigh: 0,
+    ndxChangePct: 0,
+    ndxFuturesChangePct: 0,
+    usdCnhPrice: 0,
+    usdCnhChangePct: 0,
+    indices: [],
+    lastUpdated: '--:--',
+    dataSource: 'partial',
+    errorMessage: undefined,
+    debugLogs: [],
   };
 
   const plans: AutoInvestPlan[] = [

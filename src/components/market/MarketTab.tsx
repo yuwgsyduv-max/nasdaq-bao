@@ -8,6 +8,10 @@ import {
   Check,
   Trash2,
   X,
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Bug,
 } from 'lucide-react';
 import { useFundStore } from '../../store/useFundStore';
 import {
@@ -24,11 +28,35 @@ import {
 import { ArcGauge, SPRING_TACTILE } from '../common/TactileUI';
 import { MarketCalibrateModal } from './MarketCalibrateModal';
 import { FundDetailDrawer } from '../holdings/FundDetailDrawer';
-import type { MarketTabFilter, WatchlistFund } from '../../types';
+import type { CoreIndexQuote, MarketTabFilter, WatchlistFund } from '../../types';
 import type { QuickActionMode } from '../holdings/QuickActionSheet';
 
 interface MarketTabProps {
   onOpenQuickAction: (opts: { mode: QuickActionMode; fundCode?: string }) => void;
+}
+
+const SOURCE_LABEL: Record<CoreIndexQuote['source'], string> = {
+  eastmoney: '东财',
+  tencent: '腾讯',
+  sina: '新浪',
+  unavailable: '离线',
+};
+
+function formatIndexPrice(idx: CoreIndexQuote): string {
+  const dec = idx.id === 'usdcnh' ? 4 : idx.id === 'bond' ? 3 : 2;
+  return idx.price.toLocaleString('en-US', {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  });
+}
+
+function formatPrevClose(idx: CoreIndexQuote): string {
+  if (!Number.isFinite(idx.prevClose) || idx.prevClose <= 0) return '--';
+  const dec = idx.id === 'usdcnh' ? 4 : idx.id === 'bond' ? 3 : 2;
+  return idx.prevClose.toLocaleString('en-US', {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  });
 }
 
 export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
@@ -36,33 +64,53 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
   const watchlist = useFundStore((s) => s.watchlist);
   const holdings = useFundStore((s) => s.holdings);
   const isRefreshing = useFundStore((s) => s.isRefreshing);
+  const isNavRefreshing = useFundStore((s) => s.isNavRefreshing);
+  const marketError = useFundStore((s) => s.marketError);
+  const navError = useFundStore((s) => s.navError);
+  const debugLogs = useFundStore((s) => s.debugLogs);
 
   const refreshValuation = useFundStore((s) => s.refreshValuation);
+  const refreshOfficialNavs = useFundStore((s) => s.refreshOfficialNavs);
+  const refreshWatchlistItem = useFundStore((s) => s.refreshWatchlistItem);
   const addToWatchlist = useFundStore((s) => s.addToWatchlist);
   const removeFromWatchlist = useFundStore((s) => s.removeFromWatchlist);
 
   const [activeMarket, setActiveMarket] = useState<MarketTabFilter>('all');
   const [calibrateOpen, setCalibrateOpen] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
 
-  // Universal Eastmoney fund search
+  // Universal Eastmoney fund search (no silent mock fallback on failure)
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<FundSearchResult[]>([]);
   const [searchSource, setSearchSource] = useState<'eastmoney' | 'preset'>('preset');
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
 
   // Fund detail sheet (supports both held and unheld watchlist funds!)
   const [inspectFund, setInspectFund] = useState<WatchlistFund | null>(null);
 
+  const runSearch = async (query: string) => {
+    setSearching(true);
+    setSearchError(null);
+    const res = await searchFundsEastmoney(query);
+    setSearchResults(res.results);
+    setSearchSource(res.source);
+    setSearchError(res.error || null);
+    setSearching(false);
+  };
+
   useEffect(() => {
     if (!searchOpen && !searchQuery.trim()) return;
     let cancelled = false;
     setSearching(true);
+    setSearchError(null);
     const timer = window.setTimeout(async () => {
       const res = await searchFundsEastmoney(searchQuery);
       if (!cancelled) {
         setSearchResults(res.results);
         setSearchSource(res.source);
+        setSearchError(res.error || null);
         setSearching(false);
       }
     }, 280);
@@ -76,7 +124,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
   const visibleIndices = useMemo(() => {
     const all = market.indices || [];
     if (activeMarket === 'all') {
-      return all.filter((i) => ['ndx', 'spx', 'csi300', 'chinext', 'hstech', 'gold', 'bond', 'usdcnh'].includes(i.id));
+      return all;
     }
     return all.filter((i) => matchesMarketTabFilter(i.marketType, activeMarket));
   }, [market.indices, activeMarket]);
@@ -84,9 +132,10 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
   // Featured index for the ArcGauge drawdown thermometer
   const featuredIndex = useMemo(() => {
     const all = market.indices || [];
-    if (activeMarket === 'a_share') return all.find((i) => i.id === 'csi300') || all[0];
-    if (activeMarket === 'hk') return all.find((i) => i.id === 'hstech') || all[0];
-    if (activeMarket === 'gold_bond') return all.find((i) => i.id === 'gold') || all[0];
+    if (all.length === 0) return undefined;
+    if (activeMarket === 'a_share') return all.find((i) => i.id === 'csi300') || all.find((i) => i.id === 'sse') || all[0];
+    if (activeMarket === 'hk') return all.find((i) => i.id === 'hstech') || all.find((i) => i.id === 'hsi') || all[0];
+    if (activeMarket === 'gold_bond') return all.find((i) => i.id === 'au9999') || all.find((i) => i.id === 'xau') || all[0];
     return all.find((i) => i.id === 'ndx') || all[0];
   }, [market.indices, activeMarket]);
 
@@ -119,13 +168,26 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   const activeHoldingForDrawer = inspectFund ? heldByCode.get(inspectFund.code) || null : null;
 
+  const dataSourceBadge =
+    market.dataSource === 'eastmoney'
+      ? '主源: 东方财富'
+      : market.dataSource === 'tencent+sina'
+        ? '备源: 腾讯 + 新浪'
+        : market.dataSource === 'manual'
+          ? '已手动校准'
+          : market.dataSource === 'error'
+            ? '行情拉取失败'
+            : isRefreshing
+              ? '正在拉取实时源...'
+              : '部分源可用';
+
   return (
-    <div className="pb-28 space-y-4">
+    <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       <header className="px-4 pt-safe pt-6 space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5 tabular">
-              更新于 {market.lastUpdated} · 多市场实时看板
+              {market.lastUpdated} · {dataSourceBadge}
             </div>
             <h1 className="text-[24px] leading-tight tracking-tight">
               <span className="text-[#8A8A86] font-medium">全市场 </span>
@@ -149,7 +211,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               className="w-9 h-9 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center"
               aria-label="刷新行情"
             >
-              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${isRefreshing || isNavRefreshing ? 'animate-spin' : ''}`} />
             </motion.button>
           </div>
         </div>
@@ -176,7 +238,27 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
       </header>
 
       <div className="px-4 space-y-3.5">
-        {/* Universal Fund Search (Eastmoney API + local fallback) */}
+        {/* Explicit Error Banner (zero silent mock fallback) */}
+        {(marketError || navError) && (
+          <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-[#9E2A2B] shrink-0 mt-0.5" />
+              <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
+                {marketError && <div>{marketError}</div>}
+                {navError && <div className={marketError ? 'mt-0.5 opacity-90' : ''}>{navError}</div>}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshValuation()}
+              className="shrink-0 px-3 py-1.5 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {/* Universal Fund Search (Eastmoney API, explicit error on failure) */}
         <section className="relative z-20">
           <div className="relative flex items-center">
             <Search className="w-4 h-4 text-[#8A8A86] absolute left-4 pointer-events-none" />
@@ -188,7 +270,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                 setSearchQuery(e.target.value);
                 setSearchOpen(true);
               }}
-              placeholder="搜索任意基金代码或名称（对接东方财富接口）"
+              placeholder="搜索任意基金代码或名称（东方财富实时接口）"
               className="w-full pl-10 pr-9 py-2.5 rounded-full bg-white border border-black/[0.05] text-xs text-[#111111] placeholder:text-[#8A8A86] shadow-[0_2px_10px_rgba(17,17,17,0.03)] focus:outline-none focus:ring-2 focus:ring-[#111111]/10"
             />
             {(searchQuery || searchOpen) && (
@@ -196,6 +278,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
+                  setSearchError(null);
                   setSearchOpen(false);
                 }}
                 className="w-6 h-6 rounded-full bg-[#ECECE9] text-[#8A8A86] flex items-center justify-center absolute right-2.5"
@@ -212,13 +295,27 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                 <span>
                   {searching
                     ? '正在搜索东方财富基金库...'
-                    : searchSource === 'eastmoney'
-                      ? '东方财富实时搜索结果'
-                      : '本地全市场基金库（离线/CORS回退）'}
+                    : searchError
+                      ? '搜索接口异常'
+                      : searchSource === 'eastmoney'
+                        ? '东方财富实时搜索结果'
+                        : '常用多资产基金预设'}
                 </span>
                 <span className="tabular">{searchResults.length} 条</span>
               </div>
-              {searchResults.length === 0 && !searching ? (
+
+              {searchError ? (
+                <div className="rounded-[16px] bg-[#FCE8E8] px-3 py-3 text-center space-y-2">
+                  <div className="text-[11px] font-semibold text-[#9E2A2B]">{searchError}</div>
+                  <button
+                    type="button"
+                    onClick={() => void runSearch(searchQuery)}
+                    className="px-3 py-1 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
+                  >
+                    重试搜索
+                  </button>
+                </div>
+              ) : searchResults.length === 0 && !searching ? (
                 <div className="py-5 text-center text-xs text-[#8A8A86]">未找到匹配基金</div>
               ) : (
                 searchResults.map((res) => {
@@ -240,7 +337,10 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                           </span>
                         </div>
                         <div className="text-[10px] text-[#8A8A86] tabular mt-0.5">
-                          {res.code} · 净值 {formatNav(res.unitNav)} ({formatShortNavDate(res.navDate)})
+                          {res.code}
+                          {res.unitNav > 0
+                            ? ` · 单位净值 ${formatNav(res.unitNav)} (${formatShortNavDate(res.navDate)})`
+                            : ' · 添加后自动拉取官方DWJZ'}
                         </div>
                       </div>
                       <button
@@ -264,40 +364,101 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
           )}
         </section>
 
-        {/* Core Indices Grid */}
-        <section className="grid grid-cols-2 gap-2">
-          {visibleIndices.map((idx) => (
-            <motion.button
-              key={idx.id}
-              type="button"
-              whileTap={{ scale: 0.96 }}
-              onClick={() => setCalibrateOpen(true)}
-              className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between"
-            >
-              <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-xs font-bold text-[#111111] truncate">{idx.name}</span>
-                <span className="text-[9.5px] text-[#8A8A86] tabular shrink-0">{idx.symbol}</span>
+        {/* Core Indices Grid (strictly real verified quotes with prevClose, source, statusLabel) */}
+        {visibleIndices.length === 0 ? (
+          isRefreshing ? (
+            <section className="grid grid-cols-2 gap-2">
+              {[0, 1, 2, 3].map((k) => (
+                <div key={k} className="soft-card rounded-[20px] px-3.5 py-4 animate-pulse space-y-2.5">
+                  <div className="h-3 w-16 rounded bg-[#ECECE9]" />
+                  <div className="h-5 w-24 rounded bg-[#ECECE9]" />
+                  <div className="h-2.5 w-20 rounded bg-[#F4F4F2]" />
+                </div>
+              ))}
+            </section>
+          ) : (
+            <section className="soft-card rounded-[24px] py-8 px-4 text-center space-y-2.5">
+              <AlertTriangle className="w-6 h-6 text-[#9E2A2B] mx-auto" />
+              <div className="text-xs font-bold text-[#111111]">行情拉取失败，暂无实时数据</div>
+              <div className="text-[10.5px] text-[#8A8A86]">已禁用离线假数据兜底，请确认网络后重试</div>
+              <button
+                type="button"
+                onClick={() => void refreshValuation()}
+                className="px-4 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-xs font-bold"
+              >
+                重新拉取行情
+              </button>
+            </section>
+          )
+        ) : (
+          <section className="space-y-2">
+            {activeMarket === 'gold_bond' && (
+              <div className="px-1 text-[10px] text-[#8A8A86] leading-relaxed">
+                黄金已明确区分：<strong className="text-[#111111]">上海金 Au99.99（国内 · 元/克）</strong> 与{' '}
+                <strong className="text-[#111111]">伦敦金 XAU（国际 · USD/oz）</strong>。债基按官方{' '}
+                <code className="font-mono">DWJZ</code> 单位净值更新。
               </div>
-              <div className="flex items-baseline justify-between mt-2 tabular">
-                <span className="text-[15px] font-extrabold text-[#111111]">
-                  {idx.price.toLocaleString('en-US', {
-                    minimumFractionDigits: idx.id === 'usdcnh' ? 4 : idx.id === 'bond' ? 3 : 2,
-                    maximumFractionDigits: idx.id === 'usdcnh' ? 4 : idx.id === 'bond' ? 3 : 2,
-                  })}
-                </span>
-                <span
-                  className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none"
-                  style={getTrendBadgeStyle(idx.changePct)}
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              {visibleIndices.map((idx) => (
+                <motion.button
+                  key={idx.id}
+                  type="button"
+                  whileTap={{ scale: 0.96 }}
+                  onClick={() => setCalibrateOpen(true)}
+                  className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between gap-1.5"
                 >
-                  {formatPercent(idx.changePct)}
-                </span>
-              </div>
-            </motion.button>
-          ))}
-        </section>
+                  <div className="flex items-start justify-between w-full gap-1">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs font-bold text-[#111111] truncate">{idx.name}</span>
+                        {idx.tag && (
+                          <span className="shrink-0 text-[8.5px] px-1 py-[1px] rounded bg-[#ECECE9] text-[#555550] font-bold">
+                            {idx.tag}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[9px] text-[#8A8A86] tabular block">
+                        {idx.symbol}
+                        {idx.unit ? ` · ${idx.unit}` : ''}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
+                      {SOURCE_LABEL[idx.source]}
+                    </span>
+                  </div>
 
-        {/* Drawdown Thermometer Arc Card for Featured Market Index */}
-        {featuredIndex && (
+                  <div className="flex items-baseline justify-between tabular">
+                    <span className="text-[15px] font-extrabold text-[#111111]">
+                      {formatIndexPrice(idx)}
+                    </span>
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none"
+                      style={getTrendBadgeStyle(idx.changePct)}
+                    >
+                      {formatPercent(idx.changePct)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[9.5px] text-[#8A8A86] tabular pt-1 border-t border-black/[0.04]">
+                    <span>昨收 {formatPrevClose(idx)}</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-semibold ${
+                        idx.isTrading ? 'text-[#1D3B0A]' : 'text-[#8A8A86]'
+                      }`}
+                    >
+                      {idx.isTrading && <span className="w-1.5 h-1.5 rounded-full bg-[#2E9E5B]" />}
+                      {idx.statusLabel}
+                    </span>
+                  </div>
+                </motion.button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Drawdown Thermometer Arc Card for Featured Market Index (REAL K-line high ONLY) */}
+        {featuredIndex && featuredIndex.allTimeHigh > 0 ? (
           <motion.section
             key={featuredIndex.id}
             initial={{ opacity: 0, y: 10 }}
@@ -305,16 +466,18 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
             transition={SPRING_TACTILE}
             className="soft-card rounded-[28px] p-4 flex flex-col items-center"
           >
-            <div className="w-full flex items-center justify-between mb-1">
-              <div>
+            <div className="w-full flex items-center justify-between gap-2 mb-1">
+              <div className="min-w-0">
                 <div className="text-xs font-bold text-[#111111]">
                   {featuredIndex.name} 回撤温度计
                 </div>
-                <div className="text-[10px] text-[#8A8A86] tabular">
-                  前高 {featuredIndex.allTimeHigh.toLocaleString('en-US', { maximumFractionDigits: 1 })}
+                <div className="text-[10px] text-[#8A8A86] tabular leading-snug">
+                  {featuredIndex.highSource || '历史K线'}高点{' '}
+                  {featuredIndex.allTimeHigh.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                  {featuredIndex.highDate ? ` (${featuredIndex.highDate})` : ''}
                 </div>
               </div>
-              <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${rhythmTip.bg} ${rhythmTip.ink}`}>
+              <span className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold ${rhythmTip.bg} ${rhythmTip.ink}`}>
                 {rhythmTip.label}
               </span>
             </div>
@@ -325,21 +488,32 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               strokeWidth={15}
               gradientId={`dd-${featuredIndex.id}`}
               gradientColors={['#111111', '#EF5B5B']}
-              centerLabel="距前高回撤"
-              centerValue={drawdownAbs === 0 ? '0.0%' : `-${drawdownAbs.toFixed(1)}%`}
-              subLabel={`${featuredIndex.symbol} · ${featuredIndex.price.toFixed(1)}`}
+              centerLabel="距真实前高回撤"
+              centerValue={drawdownAbs < 0.05 ? '0.0%' : `-${drawdownAbs.toFixed(1)}%`}
+              subLabel={`${featuredIndex.symbol} · ${formatIndexPrice(featuredIndex)}`}
             />
           </motion.section>
-        )}
+        ) : featuredIndex ? (
+          <section className="soft-card rounded-[24px] px-4 py-3.5 text-center text-[11px] text-[#8A8A86]">
+            {featuredIndex.name} 历史 K 线前高数据暂未获取，已禁用静态前高兜底
+          </section>
+        ) : null}
 
-        {/* Watchlist Funds Table (Unit NAV / NAV Date / Daily Change %) */}
+        {/* Watchlist Funds Table (Official DWJZ / FSRQ ONLY, NEVER LJJZ) */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-[15px] tracking-tight">
               <span className="text-[#8A8A86] font-medium">我的自选 </span>
               <span className="text-[#111111] font-bold tabular">({visibleWatchlist.length})</span>
             </h2>
-            <span className="text-[10.5px] text-[#8A8A86]">点击查看净值图与买点</span>
+            <button
+              type="button"
+              onClick={() => void refreshOfficialNavs()}
+              className="text-[10.5px] font-semibold text-[#555550] flex items-center gap-1"
+            >
+              <RefreshCw className={`w-3 h-3 ${isNavRefreshing ? 'animate-spin' : ''}`} />
+              同步官方DWJZ
+            </button>
           </div>
 
           {visibleWatchlist.length === 0 ? (
@@ -375,19 +549,36 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5 mt-1 text-[10px] text-[#8A8A86] tabular">
+                      <div className="flex items-center flex-wrap gap-1.5 mt-1 text-[10px] text-[#8A8A86] tabular">
                         <span>{fund.code}</span>
                         <span>·</span>
                         <span>净值日期 {formatShortNavDate(fund.navDate)}</span>
-                        <span>·</span>
-                        <span>{meta.confirmLagDays === 0 ? 'T日' : 'T+1'}</span>
+                        {fund.source === 'lsjz' ? (
+                          <span className="px-1.5 py-[0.5px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] text-[9px] font-bold">
+                            官方DWJZ
+                          </span>
+                        ) : (
+                          <span>· {meta.confirmLagDays === 0 ? 'T日' : 'T+1'}</span>
+                        )}
                       </div>
+                      {fund.navError && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void refreshWatchlistItem(fund.code);
+                          }}
+                          className="mt-1 inline-flex items-center gap-1 text-[9.5px] font-semibold text-[#9E2A2B] bg-[#FCE8E8] px-2 py-0.5 rounded-full"
+                        >
+                          净值拉取失败 · 点击重试
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       <div className="text-right tabular">
                         <div className="text-[13px] font-extrabold text-[#111111]">
-                          {formatNav(fund.unitNav)}
+                          {fund.unitNav > 0 ? formatNav(fund.unitNav) : '--'}
                         </div>
                         <span
                           className="inline-block mt-0.5 px-1.5 py-[1px] rounded-full text-[10px] font-bold leading-tight"
@@ -411,6 +602,52 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                   </motion.div>
                 );
               })}
+            </div>
+          )}
+        </section>
+
+        {/* Temporary Collapsible API Debug Log Panel */}
+        <section className="soft-card rounded-[22px] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setDebugOpen((v) => !v)}
+            className="w-full px-4 py-2.5 flex items-center justify-between text-[11px] font-bold text-[#555550]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Bug className="w-3.5 h-3.5" />
+              接口调试日志（临时 · {debugLogs.length} 条）
+            </span>
+            {debugOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {debugOpen && (
+            <div className="border-t border-black/[0.05] px-3 py-2.5 space-y-2 max-h-[300px] overflow-y-auto bg-[#F9F9F7]">
+              {debugLogs.length === 0 ? (
+                <div className="text-[10.5px] text-[#8A8A86] text-center py-3">暂无请求日志</div>
+              ) : (
+                debugLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded-[12px] bg-white border border-black/[0.05] p-2.5 text-[10px] space-y-1 tabular"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#111111] truncate">{log.source}</span>
+                      <span
+                        className={`shrink-0 px-1.5 py-[1px] rounded-full text-[9px] font-bold ${
+                          log.ok ? 'bg-[#EAF6C9] text-[#1D3B0A]' : 'bg-[#FCE8E8] text-[#9E2A2B]'
+                        }`}
+                      >
+                        {String(log.status)} · {log.timestamp}
+                      </span>
+                    </div>
+                    <div className="text-[#555550] break-all font-mono text-[9px]">{log.url}</div>
+                    <div className="font-semibold text-[#111111]">{log.parsedSummary}</div>
+                    <div className="text-[#8A8A86] break-all font-mono text-[9px] line-clamp-2">
+                      {log.rawPreview}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           )}
         </section>

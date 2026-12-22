@@ -134,7 +134,7 @@ export function calculateHoldingEstimatedChange(
  */
 export function computeHoldingMetrics(
   holding: Holding,
-  market: MarketSnapshot,
+  _market: MarketSnapshot,
   transactions: Transaction[]
 ): HoldingMetrics {
   const safeShares = Math.max(0, Number.isFinite(holding.shares) ? holding.shares : 0);
@@ -145,24 +145,13 @@ export function computeHoldingMetrics(
   const yesterdayMarketValue = safeShares * yesterdayNav;
   const latestMarketValue = safeShares * latestNav;
 
-  const estimatedChangePct = calculateHoldingEstimatedChange(holding, market);
-
-  let todayProfit = 0;
-  let todayProfitPct = 0;
-  let estimatedNav = latestNav;
-  let currentMarketValue = latestMarketValue;
-
-  if (holding.navStatus === 'updated') {
-    todayProfit = safeShares * (latestNav - yesterdayNav);
-    todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
-    estimatedNav = latestNav;
-    currentMarketValue = latestMarketValue;
-  } else {
-    todayProfit = yesterdayMarketValue * estimatedChangePct;
-    todayProfitPct = estimatedChangePct;
-    estimatedNav = yesterdayNav * (1 + estimatedChangePct);
-    currentMarketValue = yesterdayMarketValue + todayProfit;
-  }
+  // STRICT RULE: Never use inaccurate intraday index-based estimation for fund holdings/P&L.
+  // Always compute strictly from official Eastmoney lsjz DWJZ (latestNav) and previous DWJZ (yesterdayNav).
+  const todayProfit = safeShares * (latestNav - yesterdayNav);
+  const todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
+  const estimatedNav = latestNav;
+  const estimatedChangePct = todayProfitPct;
+  const currentMarketValue = latestMarketValue;
 
   // Sum pending (in-transit T+1/T+2) buy amounts for this holding
   const pendingTxs = transactions.filter(

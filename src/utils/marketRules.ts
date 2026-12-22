@@ -64,7 +64,7 @@ export const MARKET_META: Record<MarketType, MarketMeta> = {
     inkColor: '#5C4406',
     confirmRuleText: 'T日净值确认',
     confirmLagDays: 0,
-    defaultBenchmarkId: 'gold',
+    defaultBenchmarkId: 'au9999',
     usesFx: false,
     defaultFeeRate: 0,
   },
@@ -129,11 +129,12 @@ export function inferBenchmarkId(fundName: string, marketType: MarketType): Core
     return 'hsi';
   }
   if (marketType === 'a_share') {
-    if (/创业板|成长|科创/.test(n)) return 'chinext';
-    if (/上证|红利|50/.test(n)) return 'sse';
+    if (/科创/.test(n)) return 'star50';
+    if (/创业板|成长/.test(n)) return 'chinext';
+    if (/上证|红利/.test(n)) return 'sse';
     return 'csi300';
   }
-  if (marketType === 'gold') return 'gold';
+  if (marketType === 'gold') return 'au9999';
   return 'bond';
 }
 

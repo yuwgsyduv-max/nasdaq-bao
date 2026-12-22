@@ -3,12 +3,27 @@ export type TabId = 'holdings' | 'market' | 'profit' | 'tools';
 export type MarketType = 'a_share' | 'hk' | 'qdii_us' | 'gold' | 'bond';
 export type MarketTabFilter = 'all' | 'qdii_us' | 'a_share' | 'hk' | 'gold_bond';
 
-export type ColorScheme = 'cn' | 'us'; // cn: 红涨绿跌, us: 绿涨红跌
+export type ColorScheme = 'cn' | 'us';
 export type ThemeMode = 'light' | 'dark';
 export type NavStatus = 'estimated' | 'updated';
 export type TxType = 'dca' | 'buy' | 'sell' | 'init' | 'adjust';
-export type TxStatus = 'confirmed' | 'pending'; // pending = 在途资金
+export type TxStatus = 'confirmed' | 'pending';
 export type PlanFrequency = 'daily' | 'weekly' | 'biweekly' | 'monthly';
+
+export type CoreIndexId =
+  | 'ndx'
+  | 'spx'
+  | 'usdcnh'
+  | 'sse'
+  | 'csi300'
+  | 'chinext'
+  | 'star50'
+  | 'hsi'
+  | 'hstech'
+  | 'au9999'
+  | 'xau'
+  | 'gold'
+  | 'bond';
 
 export interface Account {
   id: string;
@@ -17,14 +32,35 @@ export interface Account {
 }
 
 export interface CoreIndexQuote {
-  id: 'ndx' | 'spx' | 'usdcnh' | 'csi300' | 'chinext' | 'sse' | 'hstech' | 'hsi' | 'gold' | 'bond';
+  id: CoreIndexId;
   symbol: string;
   name: string;
   marketType: MarketType;
-  price: number;
+  price: number; // current
+  prevClose: number; // 昨收价
   allTimeHigh: number;
-  changePct: number; // decimal, e.g. 0.0124 = +1.24%
+  highDate?: string; // date of historical K-line high (YYYY-MM-DD)
+  highSource?: string; // e.g. '腾讯K线(500日)' / '新浪K线(500日)'
+  changePct: number; // decimal: strictly (price - prevClose) / prevClose
+  quoteTime: string; // raw quote timestamp
+  quoteDate: string; // YYYY-MM-DD
+  statusLabel: string; // HH:mm when trading, 已收盘 · MM-DD when closed
+  isTrading: boolean;
+  source: 'eastmoney' | 'tencent' | 'sina' | 'unavailable';
   unit?: string;
+  tag?: string; // e.g. '国内金' / '国际金' / 'NDX非综合'
+  error?: string;
+}
+
+export interface MarketDebugLog {
+  id: string;
+  timestamp: string;
+  source: string;
+  url: string;
+  status: number | string;
+  rawPreview: string;
+  parsedSummary: string;
+  ok: boolean;
 }
 
 export interface FundPreset {
@@ -33,18 +69,18 @@ export interface FundPreset {
   shortName: string;
   company: string;
   marketType: MarketType;
-  benchmarkId: CoreIndexQuote['id'];
+  benchmarkId: CoreIndexId;
   category: 'A类' | 'C类' | 'ETF' | '精选' | '债基' | '黄金';
-  defaultFeeRate: number; // e.g., 0.0012 = 0.12% (一折后)
-  managementFee: number; // annual %
-  custodyFee: number; // annual %
-  salesServiceFee: number; // annual %
-  trackingBeta: number; // tracking coefficient vs benchmark
-  purchaseLimitText: string; // e.g., '限购100元' | '不限购'
+  defaultFeeRate: number;
+  managementFee: number;
+  custodyFee: number;
+  salesServiceFee: number;
+  trackingBeta: number;
+  purchaseLimitText: string;
   purchaseLimitAmount: number | null;
   referenceNav: number;
-  navDate: string; // YYYY-MM-DD
-  dailyChangePct: number; // decimal
+  navDate: string;
+  dailyChangePct: number;
 }
 
 export interface WatchlistFund {
@@ -53,14 +89,17 @@ export interface WatchlistFund {
   shortName: string;
   company?: string;
   marketType: MarketType;
-  benchmarkId: CoreIndexQuote['id'];
-  unitNav: number;
-  navDate: string; // YYYY-MM-DD
-  dailyChangePct: number; // decimal
+  benchmarkId: CoreIndexId;
+  unitNav: number; // official DWJZ only
+  prevNav?: number;
+  navDate: string; // official FSRQ only
+  dailyChangePct: number; // (unitNav - prevNav) / prevNav
   purchaseLimitText?: string;
   defaultFeeRate?: number;
   trackingBeta?: number;
   addedAt: string;
+  source?: 'lsjz' | 'search' | 'preset';
+  navError?: string;
 }
 
 export interface Holding {
@@ -69,20 +108,22 @@ export interface Holding {
   fundName: string;
   accountId: string;
   marketType: MarketType;
-  benchmarkId?: CoreIndexQuote['id'];
-  shares: number; // confirmed shares
-  costBasis: number; // remaining total cost for confirmed shares (weighted average method)
-  avgCost: number; // costBasis / shares
-  realizedProfit: number; // cumulative realized profit from sells
-  yesterdayNav: number; // T-1 official NAV
-  latestNav: number; // latest official NAV
-  navDate: string; // YYYY-MM-DD official NAV date
+  benchmarkId?: CoreIndexId;
+  shares: number;
+  costBasis: number;
+  avgCost: number;
+  realizedProfit: number;
+  yesterdayNav: number; // T-1 official DWJZ
+  latestNav: number; // latest official DWJZ
+  navDate: string; // official FSRQ
   navStatus: NavStatus;
-  trackingBeta: number; // fund tracking ratio vs benchmark
-  defaultFeeRate: number; // e.g. 0.0012
+  trackingBeta: number;
+  defaultFeeRate: number;
   purchaseLimitText: string;
-  lastDcaDate: string | null; // YYYY-MM-DD
-  navUpdatedAt: string; // display timestamp
+  lastDcaDate: string | null;
+  navUpdatedAt: string;
+  navSource?: 'lsjz' | 'manual' | 'init';
+  navError?: string;
 }
 
 export interface Transaction {
@@ -94,14 +135,14 @@ export interface Transaction {
   marketType: MarketType;
   type: TxType;
   status: TxStatus;
-  date: string; // YYYY-MM-DD (trade date)
-  confirmDate?: string; // YYYY-MM-DD (expected or actual confirmation date)
-  amount: number; // trade cash amount (gross for buy/dca, net proceeds for sell)
+  date: string;
+  confirmDate?: string;
+  amount: number;
   fee: number;
   feeRate: number;
-  nav: number; // confirmation NAV (or estimated trade-day NAV when pending)
-  shares: number; // positive for buy/dca, negative for sell
-  realizedProfit?: number; // only for sell
+  nav: number;
+  shares: number;
+  realizedProfit?: number;
   note?: string;
 }
 
@@ -113,25 +154,27 @@ export interface AutoInvestPlan {
   accountId: string;
   marketType: MarketType;
   frequency: PlanFrequency;
-  dayOfWeek?: number; // 1-5 (Mon-Fri)
-  dayOfMonth?: number; // 1-28
+  dayOfWeek?: number;
+  dayOfMonth?: number;
   amount: number;
   feeRate: number;
   active: boolean;
-  lastCheckInDate: string | null; // YYYY-MM-DD
+  lastCheckInDate: string | null;
   totalCheckIns: number;
 }
 
 export interface MarketSnapshot {
   ndxPrice: number;
   ndxAllTimeHigh: number;
-  ndxChangePct: number; // decimal
-  ndxFuturesChangePct: number; // decimal
+  ndxChangePct: number;
+  ndxFuturesChangePct: number;
   usdCnhPrice: number;
-  usdCnhChangePct: number; // decimal
+  usdCnhChangePct: number;
   indices: CoreIndexQuote[];
   lastUpdated: string;
-  dataSource: 'mock' | 'manual' | 'api';
+  dataSource: 'eastmoney' | 'tencent+sina' | 'partial' | 'error' | 'manual' | 'mock' | 'api';
+  errorMessage?: string;
+  debugLogs?: MarketDebugLog[];
 }
 
 export interface DailyFundBreakdown {
@@ -145,11 +188,11 @@ export interface DailyFundBreakdown {
 }
 
 export interface DailyHistoryRecord {
-  date: string; // YYYY-MM-DD
+  date: string;
   ndxPrice: number;
   ndxChangePct: number;
   usdCnhChangePct: number;
-  totalPrincipal: number; // cumulative net invested capital
+  totalPrincipal: number;
   totalMarketValue: number;
   dailyProfit: number;
   dailyReturnPct: number;

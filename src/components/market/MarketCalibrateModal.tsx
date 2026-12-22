@@ -87,45 +87,53 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
 
       {mode === 'intraday' ? (
         <div className="space-y-3">
-          <div className="flex flex-wrap gap-1.5">
-            {(market.indices || []).map((idx) => {
-              const selected = idx.id === selectedIndexId;
-              return (
-                <button
-                  key={idx.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedIndexId(idx.id);
-                    setIndexPctInput((idx.changePct * 100).toFixed(2));
-                  }}
-                  className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${
-                    selected ? 'bg-[#111111] text-white' : 'bg-[#F4F4F2] text-[#111111]'
-                  }`}
-                >
-                  {idx.name}
-                  <span
-                    className="ml-1 tabular text-[10px]"
-                    style={selected ? { color: '#C7E96E' } : getTrendStyle(idx.changePct)}
-                  >
-                    {formatPercent(idx.changePct)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          {(market.indices || []).length === 0 ? (
+            <div className="rounded-[20px] bg-[#F4F4F2] px-4 py-6 text-center text-xs text-[#8A8A86]">
+              暂无实时指数数据，请先在行情页点击刷新拉取
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {(market.indices || []).map((idx) => {
+                  const selected = idx.id === selectedIndexId;
+                  return (
+                    <button
+                      key={idx.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedIndexId(idx.id);
+                        setIndexPctInput((idx.changePct * 100).toFixed(2));
+                      }}
+                      className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+                        selected ? 'bg-[#111111] text-white' : 'bg-[#F4F4F2] text-[#111111]'
+                      }`}
+                    >
+                      {idx.name}
+                      <span
+                        className="ml-1 tabular text-[10px]"
+                        style={selected ? { color: '#C7E96E' } : getTrendStyle(idx.changePct)}
+                      >
+                        {formatPercent(idx.changePct)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-          <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 block">
-            <span className="text-[11px] text-[#8A8A86] block mb-1">
-              {activeIdx?.name} ({activeIdx?.symbol}) 今日涨跌幅 (%)
-            </span>
-            <input
-              type="number"
-              step="0.01"
-              value={indexPctInput}
-              onChange={(e) => setIndexPctInput(e.target.value)}
-              className="w-full bg-transparent text-[26px] font-extrabold text-[#111111] tabular focus:outline-none"
-            />
-          </label>
+              <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 block">
+                <span className="text-[11px] text-[#8A8A86] block mb-1">
+                  {activeIdx?.name} ({activeIdx?.symbol}) 今日涨跌幅 (%)
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={indexPctInput}
+                  onChange={(e) => setIndexPctInput(e.target.value)}
+                  className="w-full bg-transparent text-[26px] font-extrabold text-[#111111] tabular focus:outline-none"
+                />
+              </label>
+            </>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
