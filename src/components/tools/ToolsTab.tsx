@@ -1,0 +1,746 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+} from 'recharts';
+import {
+  CalendarCheck2,
+  Plus,
+  Trash2,
+  CheckCircle2,
+  Download,
+  Upload,
+  FileSpreadsheet,
+  RotateCcw,
+  Clock,
+  ArrowLeftRight,
+} from 'lucide-react';
+import { useFundStore } from '../../store/useFundStore';
+import { FUND_PRESETS } from '../../utils/demoData';
+import {
+  calculateBreakEvenGain,
+  calculateDcaCompound,
+  calculateTopUpProjection,
+  formatDateISO,
+} from '../../utils/finance';
+import {
+  escapeCsvCell,
+  formatCurrency,
+  formatNav,
+  formatPercent,
+  getTrendStyle,
+} from '../../utils/format';
+import { isPlanDueToday } from '../common/BottomNav';
+import { BottomDrawer } from '../common/Modal';
+import { ObsidianToggle, TactileStepper } from '../common/TactileUI';
+import type { ExportPayload, PlanFrequency } from '../../types';
+
+const FREQ_LABELS: Record<PlanFrequency, string> = {
+  daily: '每个交易日',
+  weekly: '每周',
+  biweekly: '每两周',
+  monthly: '每月',
+};
+const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+export const ToolsTab: React.FC = () => {
+  const accounts = useFundStore((s) => s.accounts);
+  const holdings = useFundStore((s) => s.holdings);
+  const transactions = useFundStore((s) => s.transactions);
+  const plans = useFundStore((s) => s.plans);
+  const settings = useFundStore((s) => s.settings);
+
+  const addPlan = useFundStore((s) => s.addPlan);
+  const togglePlanActive = useFundStore((s) => s.togglePlanActive);
+  const deletePlan = useFundStore((s) => s.deletePlan);
+  const checkInPlan = useFundStore((s) => s.checkInPlan);
+  const confirmPendingTransaction = useFundStore((s) => s.confirmPendingTransaction);
+  const toggleColorScheme = useFundStore((s) => s.toggleColorScheme);
+  const updateSettings = useFundStore((s) => s.updateSettings);
+  const buildExportPayload = useFundStore((s) => s.buildExportPayload);
+  const importBackupPayload = useFundStore((s) => s.importBackupPayload);
+  const resetDemoData = useFundStore((s) => s.resetDemoData);
+  const clearAllData = useFundStore((s) => s.clearAllData);
+  const showToast = useFundStore((s) => s.showToast);
+
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [newPlanCode, setNewPlanCode] = useState(FUND_PRESETS[0].code);
+  const [newPlanAccount, setNewPlanAccount] = useState(accounts[0]?.id || 'alipay');
+  const [newPlanFreq, setNewPlanFreq] = useState<PlanFrequency>('weekly');
+  const [newPlanAmount, setNewPlanAmount] = useState(500);
+  const [newPlanFeePct, setNewPlanFeePct] = useState('0.12');
+
+  const [calcTab, setCalcTab] = useState<'topup' | 'breakeven' | 'compound'>('topup');
+  const [calcHoldingId, setCalcHoldingId] = useState(holdings[0]?.id || '');
+  const [topUpMode, setTopUpMode] = useState<'amount' | 'target'>('amount');
+  const [topUpAmount, setTopUpAmount] = useState(2000);
+  const [targetCost, setTargetCost] = useState('');
+  const [lossPctInput, setLossPctInput] = useState('15');
+  const [sipAmount, setSipAmount] = useState('1000');
+  const [sipPeriodsPerYear, setSipPeriodsPerYear] = useState('12');
+  const [sipReturnPct, setSipReturnPct] = useState('12');
+  const [sipYears, setSipYears] = useState('10');
+
+  const fileImportRef = useRef<HTMLInputElement>(null);
+  const todayStr = formatDateISO(new Date());
+
+  const duePlans = plans.filter(
+    (p) => p.active && p.lastCheckInDate !== todayStr && isPlanDueToday(p.frequency, p.dayOfWeek, p.dayOfMonth)
+  );
+  const pendingTxs = transactions.filter((t) => t.status === 'pending');
+
+  const selectedCalcHolding = holdings.find((h) => h.id === calcHoldingId) || holdings[0];
+  const topUpResult = useMemo(() => {
+    if (!selectedCalcHolding) return null;
+    if (topUpMode === 'amount') {
+      return calculateTopUpProjection({
+        currentShares: selectedCalcHolding.shares,
+        currentAvgCost: selectedCalcHolding.avgCost,
+        currentNav: selectedCalcHolding.latestNav,
+        addAmount: topUpAmount,
+        feeRate: selectedCalcHolding.defaultFeeRate,
+      });
+    }
+    return calculateTopUpProjection({
+      currentShares: selectedCalcHolding.shares,
+      currentAvgCost: selectedCalcHolding.avgCost,
+      currentNav: selectedCalcHolding.latestNav,
+      targetAvgCost: parseFloat(targetCost) || 0,
+      feeRate: selectedCalcHolding.defaultFeeRate,
+    });
+  }, [selectedCalcHolding, topUpMode, topUpAmount, targetCost]);
+
+  const breakEvenGain = calculateBreakEvenGain(parseFloat(lossPctInput) || 0);
+  const compoundResult = useMemo(
+    () =>
+      calculateDcaCompound({
+        amountPerPeriod: parseFloat(sipAmount) || 0,
+        periodsPerYear: parseInt(sipPeriodsPerYear, 10) || 12,
+        expectedAnnualReturnPct: parseFloat(sipReturnPct) || 0,
+        years: parseFloat(sipYears) || 1,
+      }),
+    [sipAmount, sipPeriodsPerYear, sipReturnPct, sipYears]
+  );
+
+  const handleExportJson = () => {
+    const payload = buildExportPayload();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nasdaq-bao-backup-${todayStr}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('已导出 JSON 备份');
+  };
+
+  const handleExportCsv = () => {
+    const header = ['日期', '类型', '状态', '账户', '基金代码', '基金名称', '金额', '手续费', '净值', '份额', '备注'];
+    const lines = [header.join(',')];
+    transactions.forEach((tx) => {
+      const accName = accounts.find((a) => a.id === tx.accountId)?.name || tx.accountId;
+      lines.push(
+        [
+          tx.date,
+          tx.type,
+          tx.status,
+          accName,
+          tx.fundCode,
+          tx.fundName,
+          tx.amount.toFixed(2),
+          tx.fee.toFixed(2),
+          tx.nav.toFixed(4),
+          tx.shares.toFixed(4),
+          tx.note || '',
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    });
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nasdaq-bao-transactions-${todayStr}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('已导出 CSV 交易流水');
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as ExportPayload;
+      importBackupPayload(parsed);
+    } catch {
+      showToast('备份文件格式有误', 'error');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="pb-28 space-y-4">
+      <header className="px-4 pt-safe pt-5">
+        <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5">计划 · 计算 · 备份</div>
+        <h1 className="text-[24px] leading-tight tracking-tight">
+          <span className="text-[#8A8A86] font-medium">养基 </span>
+          <span className="text-[#111111] font-extrabold">工具与设置</span>
+        </h1>
+      </header>
+
+      <div className="px-4 space-y-3.5">
+        {/* Today's Pending Check-ins */}
+        {duePlans.length > 0 && (
+          <section className="rounded-[24px] bg-[#111111] text-white p-4 space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#C7E96E]">
+              <CalendarCheck2 className="w-4 h-4" />
+              今日待打卡定投 ({duePlans.length})
+            </div>
+            {duePlans.map((plan) => {
+              const acc = accounts.find((a) => a.id === plan.accountId);
+              return (
+                <div
+                  key={plan.id}
+                  className="rounded-[18px] bg-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold truncate">{plan.fundName}</div>
+                    <div className="text-[10px] text-white/60 tabular mt-0.5">
+                      {acc?.name} · {FREQ_LABELS[plan.frequency]} ¥{plan.amount}
+                    </div>
+                  </div>
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    onClick={() => checkInPlan(plan.id, true)}
+                    className="shrink-0 px-3.5 py-1.5 rounded-full bg-[#C7E96E] text-[#1D3B0A] text-[11px] font-extrabold"
+                  >
+                    打卡
+                  </motion.button>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {/* In-transit queue */}
+        {pendingTxs.length > 0 && (
+          <section className="soft-card rounded-[24px] p-4 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#5C4406]">
+              <Clock className="w-4 h-4" />
+              在途待确认 ({pendingTxs.length})
+            </div>
+            {pendingTxs.map((tx) => {
+              const h = holdings.find((it) => it.id === tx.holdingId);
+              return (
+                <div
+                  key={tx.id}
+                  className="rounded-[16px] bg-[#FCE89C]/45 px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#111111] truncate">{tx.fundName}</div>
+                    <div className="text-[10px] text-[#5C4406] tabular mt-0.5">
+                      {tx.date} · ¥{tx.amount.toFixed(2)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => confirmPendingTransaction(tx.id, h?.latestNav ?? tx.nav)}
+                    className="shrink-0 px-3 py-1 rounded-full bg-[#111111] text-[#C7E96E] text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" /> 确认
+                  </button>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {/* Auto-invest Plans Card */}
+        <section className="soft-card rounded-[28px] p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#111111]">定投计划管理</h2>
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.92 }}
+              onClick={() => setPlanModalOpen(true)}
+              className="px-3 py-1 rounded-full bg-[#111111] text-white text-[11px] font-bold flex items-center gap-0.5"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#C7E96E]" /> 新建
+            </motion.button>
+          </div>
+          {plans.length === 0 ? (
+            <div className="text-xs text-[#8A8A86] text-center py-4">暂无定投计划</div>
+          ) : (
+            <div className="space-y-2">
+              {plans.map((p) => {
+                const acc = accounts.find((a) => a.id === p.accountId);
+                const freqText =
+                  p.frequency === 'weekly' || p.frequency === 'biweekly'
+                    ? `${FREQ_LABELS[p.frequency]}${WEEKDAY_NAMES[p.dayOfWeek ?? 1]}`
+                    : p.frequency === 'monthly'
+                      ? `每月${p.dayOfMonth ?? 1}日`
+                      : FREQ_LABELS.daily;
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-[20px] bg-[#F4F4F2] px-3.5 py-3 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className={`text-xs font-bold truncate ${p.active ? 'text-[#111111]' : 'text-[#8A8A86] line-through'}`}>
+                        {p.fundName}
+                      </div>
+                      <div className="text-[10px] text-[#8A8A86] mt-0.5 tabular">
+                        {acc?.name} · {freqText} · ¥{p.amount} · 已打卡{p.totalCheckIns}次
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <ObsidianToggle
+                        checked={p.active}
+                        onChange={() => togglePlanActive(p.id)}
+                        ariaLabel="切换定投计划开关"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => deletePlan(p.id)}
+                        className="p-1 text-[#B0B0AA] hover:text-[#EF5B5B]"
+                        aria-label="删除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Calculators Card */}
+        <section className="soft-card rounded-[28px] p-4 space-y-3">
+          <h2 className="text-sm font-bold text-[#111111]">养基实用计算器</h2>
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#ECECE9]">
+            {[
+              { id: 'topup', label: '补仓摊薄' },
+              { id: 'breakeven', label: '回本涨幅' },
+              { id: 'compound', label: '复利测算' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setCalcTab(t.id as typeof calcTab)}
+                className={`py-1.5 rounded-full text-xs font-bold transition-colors ${
+                  calcTab === t.id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {calcTab === 'topup' && (
+            <div className="space-y-3">
+              {holdings.length === 0 ? (
+                <div className="text-xs text-[#8A8A86] text-center py-4">请先添加持仓</div>
+              ) : (
+                <>
+                  <select
+                    value={selectedCalcHolding?.id || ''}
+                    onChange={(e) => setCalcHoldingId(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-[18px] bg-[#F4F4F2] text-xs font-semibold text-[#111111]"
+                  >
+                    {holdings.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.fundName} (均价 {formatNav(h.avgCost)} / 现价 {formatNav(h.latestNav)})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setTopUpMode('amount')}
+                      className={`py-2 rounded-full font-bold transition ${
+                        topUpMode === 'amount' ? 'bg-[#111111] text-[#C7E96E]' : 'bg-[#F4F4F2] text-[#8A8A86]'
+                      }`}
+                    >
+                      按补仓金额
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTopUpMode('target');
+                        if (selectedCalcHolding && !targetCost) {
+                          setTargetCost(((selectedCalcHolding.avgCost + selectedCalcHolding.latestNav) / 2).toFixed(4));
+                        }
+                      }}
+                      className={`py-2 rounded-full font-bold transition ${
+                        topUpMode === 'target' ? 'bg-[#111111] text-[#C7E96E]' : 'bg-[#F4F4F2] text-[#8A8A86]'
+                      }`}
+                    >
+                      按目标成本
+                    </button>
+                  </div>
+
+                  {topUpMode === 'amount' ? (
+                    <TactileStepper value={topUpAmount} step={500} min={0} onChange={setTopUpAmount} />
+                  ) : (
+                    <label className="rounded-[18px] bg-[#F4F4F2] px-4 py-2.5 block">
+                      <span className="text-[10px] text-[#8A8A86] block">期望目标持仓均价</span>
+                      <input
+                        type="number"
+                        step="0.0001"
+                        value={targetCost}
+                        onChange={(e) => setTargetCost(e.target.value)}
+                        className="w-full bg-transparent text-base font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+                      />
+                    </label>
+                  )}
+
+                  {topUpResult ? (
+                    <div className="rounded-[20px] bg-[#EAF6C9] p-3.5 grid grid-cols-3 gap-2 text-center">
+                      <div>
+                        <div className="text-[10px] text-[#1D3B0A]/70">补仓金额</div>
+                        <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                          ¥{formatCurrency(topUpResult.addAmount)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-[#1D3B0A]/70">新均价</div>
+                        <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                          {formatNav(topUpResult.newAvgCost)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-[#1D3B0A]/70">新收益率</div>
+                        <div className="text-xs font-extrabold tabular mt-0.5" style={getTrendStyle(topUpResult.newReturnPct)}>
+                          {formatPercent(topUpResult.newReturnPct)}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-[16px] bg-[#FCE89C] text-[#5C4406] text-[11px] px-3 py-2">
+                      目标均价需介于「当前均价」与「最新净值」之间
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {calcTab === 'breakeven' && (
+            <div className="space-y-3">
+              <div className="flex items-center gap-3 px-1">
+                <input
+                  type="range"
+                  min="1"
+                  max="80"
+                  value={lossPctInput}
+                  onChange={(e) => setLossPctInput(e.target.value)}
+                  className="flex-1 accent-[#111111]"
+                />
+                <span className="px-3 py-1 rounded-full bg-[#111111] text-white text-xs font-bold tabular">
+                  -{lossPctInput}%
+                </span>
+              </div>
+              <div className="rounded-[24px] bg-[#111111] text-white p-5 text-center">
+                <div className="text-[11px] text-white/60">回本所需上涨幅度</div>
+                <div className="text-[36px] font-extrabold text-[#C7E96E] tabular my-1 leading-none">
+                  {breakEvenGain !== null ? `+${breakEvenGain.toFixed(1)}%` : '∞'}
+                </div>
+                <div className="text-[10px] text-white/50">亏损越深，反弹难度非线性放大</div>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5 text-center text-[10px]">
+                {[10, 20, 30, 50].map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    onClick={() => setLossPctInput(String(lv))}
+                    className="rounded-[14px] bg-[#F4F4F2] py-2 font-semibold"
+                  >
+                    <div className="text-[#8A8A86] tabular">亏 {lv}%</div>
+                    <div className="text-[#111111] font-bold tabular mt-0.5">
+                      +{calculateBreakEvenGain(lv)?.toFixed(0)}%
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {calcTab === 'compound' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2 block">
+                  <span className="text-[10px] text-[#8A8A86] block">每期定投 (元)</span>
+                  <input
+                    type="number"
+                    value={sipAmount}
+                    onChange={(e) => setSipAmount(e.target.value)}
+                    className="w-full bg-transparent text-sm font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+                  />
+                </label>
+                <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2 block">
+                  <span className="text-[10px] text-[#8A8A86] block">频率</span>
+                  <select
+                    value={sipPeriodsPerYear}
+                    onChange={(e) => setSipPeriodsPerYear(e.target.value)}
+                    className="w-full bg-transparent text-xs font-bold text-[#111111] mt-1 focus:outline-none"
+                  >
+                    <option value="250">每日</option>
+                    <option value="52">每周</option>
+                    <option value="26">每两周</option>
+                    <option value="12">每月</option>
+                  </select>
+                </label>
+                <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2 block">
+                  <span className="text-[10px] text-[#8A8A86] block">预期年化 (%)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={sipReturnPct}
+                    onChange={(e) => setSipReturnPct(e.target.value)}
+                    className="w-full bg-transparent text-sm font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+                  />
+                </label>
+                <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2 block">
+                  <span className="text-[10px] text-[#8A8A86] block">定投年限 (年)</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="40"
+                    value={sipYears}
+                    onChange={(e) => setSipYears(e.target.value)}
+                    className="w-full bg-transparent text-sm font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+                  />
+                </label>
+              </div>
+              <div className="rounded-[20px] bg-[#EAF6C9] p-3 grid grid-cols-3 gap-2 text-center">
+                <div>
+                  <div className="text-[10px] text-[#1D3B0A]/70">本金</div>
+                  <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                    {(compoundResult.totalPrincipal / 10000).toFixed(1)}w
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[#1D3B0A]/70">预估总值</div>
+                  <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                    {(compoundResult.futureValue / 10000).toFixed(1)}w
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[#1D3B0A]/70">倍数</div>
+                  <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                    {compoundResult.multiple.toFixed(2)}×
+                  </div>
+                </div>
+              </div>
+              <div className="h-[130px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={compoundResult.series} margin={{ top: 6, right: 6, left: -14, bottom: 0 }}>
+                    <XAxis
+                      dataKey="year"
+                      tick={{ fontSize: 10, fill: '#8A8A86' }}
+                      axisLine={false}
+                      tickLine={false}
+                      tickFormatter={(v) => `${v}y`}
+                    />
+                    <YAxis
+                      tick={{ fontSize: 10, fill: '#8A8A86' }}
+                      axisLine={false}
+                      tickLine={false}
+                      width={42}
+                      tickFormatter={(v: number) => `${(v / 10000).toFixed(0)}w`}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        borderColor: '#EAEAE6',
+                        borderRadius: '14px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Area name="总资产" type="monotone" dataKey="value" stroke="#111111" fill="#C7E96E" fillOpacity={0.45} strokeWidth={2} />
+                    <Area name="本金" type="monotone" dataKey="principal" stroke="#8A8A86" fill="#ECECE9" fillOpacity={0.6} strokeWidth={1.5} />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Settings & Data Backup Card */}
+        <section className="soft-card rounded-[28px] p-4 space-y-3">
+          <h2 className="text-sm font-bold text-[#111111]">偏好与数据备份</h2>
+
+          <div className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <ArrowLeftRight className="w-4 h-4 text-[#111111]" />
+              <div>
+                <div className="text-xs font-bold text-[#111111]">
+                  {settings.colorScheme === 'us' ? '海外牛油果绿涨' : '国内珊瑚红涨'}
+                </div>
+                <div className="text-[10px] text-[#8A8A86]">一键切换涨跌色系</div>
+              </div>
+            </div>
+            <ObsidianToggle
+              checked={settings.colorScheme === 'us'}
+              onChange={toggleColorScheme}
+              ariaLabel="切换涨跌配色"
+            />
+          </div>
+
+          <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-2.5 block">
+            <span className="text-[10px] font-semibold text-[#8A8A86] block mb-0.5">
+              OCR 视觉接口 URL（预留）
+            </span>
+            <input
+              type="url"
+              value={settings.ocrApiEndpoint || ''}
+              onChange={(e) => updateSettings({ ocrApiEndpoint: e.target.value })}
+              placeholder="https://your-worker.example.com/ocr"
+              className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none"
+            />
+          </label>
+
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className="py-2.5 rounded-[18px] bg-[#F4F4F2] text-[#111111] text-[11px] font-bold flex flex-col items-center gap-1"
+            >
+              <Download className="w-4 h-4" /> JSON备份
+            </button>
+            <button
+              type="button"
+              onClick={() => fileImportRef.current?.click()}
+              className="py-2.5 rounded-[18px] bg-[#F4F4F2] text-[#111111] text-[11px] font-bold flex flex-col items-center gap-1"
+            >
+              <Upload className="w-4 h-4" /> 恢复备份
+            </button>
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="py-2.5 rounded-[18px] bg-[#F4F4F2] text-[#111111] text-[11px] font-bold flex flex-col items-center gap-1"
+            >
+              <FileSpreadsheet className="w-4 h-4" /> 导出CSV
+            </button>
+            <input ref={fileImportRef} type="file" accept="application/json" onChange={handleImportJson} className="hidden" />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm('确认重置为内置 4 个月演示数据？')) resetDemoData();
+              }}
+              className="py-2.5 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> 重置演示
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm('确认清空全部持仓与流水数据？')) clearAllData();
+              }}
+              className="py-2.5 rounded-full bg-[#FCE8E8] text-[#B32626] text-xs font-semibold flex items-center justify-center gap-1"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> 清空数据
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Add Auto-Invest Plan Drawer */}
+      <BottomDrawer
+        open={planModalOpen}
+        onClose={() => setPlanModalOpen(false)}
+        title="新建定投计划"
+        subtitle="支持每日 / 每周 / 每两周 / 每月提醒打卡"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const preset = FUND_PRESETS.find((f) => f.code === newPlanCode);
+            if (!preset || newPlanAmount <= 0) return;
+            addPlan({
+              fundCode: preset.code,
+              fundName: preset.name,
+              accountId: newPlanAccount,
+              frequency: newPlanFreq,
+              dayOfWeek: new Date().getDay() === 0 || new Date().getDay() === 6 ? 1 : new Date().getDay(),
+              dayOfMonth: Math.min(28, new Date().getDate()),
+              amount: newPlanAmount,
+              feeRate: (parseFloat(newPlanFeePct) || 0) / 100,
+            });
+            setPlanModalOpen(false);
+          }}
+          className="space-y-3"
+        >
+          <select
+            value={newPlanCode}
+            onChange={(e) => {
+              setNewPlanCode(e.target.value);
+              const f = FUND_PRESETS.find((it) => it.code === e.target.value);
+              if (f) setNewPlanFeePct((f.defaultFeeRate * 100).toFixed(2));
+            }}
+            className="w-full px-3.5 py-2.5 rounded-[18px] bg-[#F4F4F2] text-sm font-semibold text-[#111111]"
+          >
+            {FUND_PRESETS.map((f) => (
+              <option key={f.code} value={f.code}>
+                {f.name} ({f.code})
+              </option>
+            ))}
+          </select>
+
+          <TactileStepper value={newPlanAmount} step={100} min={10} onChange={setNewPlanAmount} />
+
+          <div className="grid grid-cols-3 gap-2">
+            <select
+              value={newPlanAccount}
+              onChange={(e) => setNewPlanAccount(e.target.value)}
+              className="px-3 py-2 rounded-[16px] bg-[#F4F4F2] text-xs font-semibold text-[#111111]"
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={newPlanFreq}
+              onChange={(e) => setNewPlanFreq(e.target.value as PlanFrequency)}
+              className="px-3 py-2 rounded-[16px] bg-[#F4F4F2] text-xs font-semibold text-[#111111]"
+            >
+              <option value="daily">每日</option>
+              <option value="weekly">每周</option>
+              <option value="biweekly">每两周</option>
+              <option value="monthly">每月</option>
+            </select>
+            <input
+              type="number"
+              step="0.01"
+              value={newPlanFeePct}
+              onChange={(e) => setNewPlanFeePct(e.target.value)}
+              className="px-3 py-2 rounded-[16px] bg-[#F4F4F2] text-xs font-bold text-[#111111] tabular text-center"
+              placeholder="费率%"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="w-full py-3.5 rounded-full bg-[#111111] text-[#C7E96E] text-sm font-bold"
+          >
+            创建定投计划
+          </button>
+        </form>
+      </BottomDrawer>
+    </div>
+  );
+};

@@ -1,0 +1,478 @@
+import type {
+  CashFlow,
+  Holding,
+  HoldingMetrics,
+  MarketSnapshot,
+  NavStatus,
+  PortfolioSummary,
+  Transaction,
+} from '../types';
+
+/**
+ * Compute QDII estimated daily change percentage from Nasdaq-100 and USD/CNH moves.
+ * Formula: estimatedChangePct = (1 + ndxChangePct) * (1 + usdCnhChangePct) - 1
+ * Optionally scaled by a fund's trackingBeta (default 1.0).
+ */
+export function calculateQdiiEstimatedChange(
+  ndxChangePct: number,
+  usdCnhChangePct: number,
+  trackingBeta = 1
+): number {
+  if (!Number.isFinite(ndxChangePct) || !Number.isFinite(usdCnhChangePct)) {
+    return 0;
+  }
+  const beta = Number.isFinite(trackingBeta) && trackingBeta > 0 ? trackingBeta : 1;
+  const raw = (1 + ndxChangePct) * (1 + usdCnhChangePct) - 1;
+  return raw * beta;
+}
+
+/**
+ * Compute confirmed buy shares & fee from gross investment amount.
+ */
+export function calculateBuyOrder(amount: number, confirmNav: number, feeRate: number) {
+  const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
+  const safeNav = confirmNav > 0 && Number.isFinite(confirmNav) ? confirmNav : 0;
+  const safeFeeRate = Math.min(0.1, Math.max(0, Number.isFinite(feeRate) ? feeRate : 0));
+
+  const fee = safeAmount * safeFeeRate;
+  const netAmount = Math.max(0, safeAmount - fee);
+  const confirmedShares = safeNav > 0 ? netAmount / safeNav : 0;
+
+  return {
+    fee: roundTo(fee, 2),
+    netAmount: roundTo(netAmount, 2),
+    confirmedShares: roundTo(confirmedShares, 4),
+  };
+}
+
+/**
+ * Apply weighted-average cost reduction for a sell transaction.
+ * Returns updated costBasis, avgCost, shares, and realized profit.
+ */
+export function calculateSellOrder(
+  currentShares: number,
+  currentCostBasis: number,
+  sellShares: number,
+  sellNav: number,
+  feeRate = 0
+) {
+  const safeCurrentShares = Math.max(0, currentShares);
+  const safeSellShares = Math.min(safeCurrentShares, Math.max(0, sellShares));
+  const safeNav = sellNav > 0 && Number.isFinite(sellNav) ? sellNav : 0;
+  const safeFeeRate = Math.min(0.1, Math.max(0, Number.isFinite(feeRate) ? feeRate : 0));
+
+  const avgCost = safeCurrentShares > 0 ? currentCostBasis / safeCurrentShares : 0;
+  const grossProceeds = safeSellShares * safeNav;
+  const fee = grossProceeds * safeFeeRate;
+  const netProceeds = Math.max(0, grossProceeds - fee);
+
+  const reducedCost = avgCost * safeSellShares;
+  const realizedProfit = netProceeds - reducedCost;
+
+  const remainingShares = Math.max(0, safeCurrentShares - safeSellShares);
+  const remainingCostBasis = remainingShares > 1e-6 ? Math.max(0, currentCostBasis - reducedCost) : 0;
+  const newAvgCost = remainingShares > 1e-6 ? remainingCostBasis / remainingShares : 0;
+
+  return {
+    sellShares: roundTo(safeSellShares, 4),
+    fee: roundTo(fee, 2),
+    grossProceeds: roundTo(grossProceeds, 2),
+    netProceeds: roundTo(netProceeds, 2),
+    reducedCost: roundTo(reducedCost, 2),
+    realizedProfit: roundTo(realizedProfit, 2),
+    remainingShares: roundTo(remainingShares, 4),
+    remainingCostBasis: roundTo(remainingCostBasis, 2),
+    newAvgCost: roundTo(newAvgCost, 4),
+  };
+}
+
+/**
+ * Calculate days between a YYYY-MM-DD string and reference date.
+ */
+export function daysBetween(fromDateStr: string | null, toDate: Date = new Date()): number | null {
+  if (!fromDateStr) return null;
+  const parts = fromDateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  const from = new Date(parts[0], parts[1] - 1, parts[2]);
+  const to = new Date(toDate.getFullYear(), toDate.getMonth(), toDate.getDate());
+  const diffMs = to.getTime() - from.getTime();
+  return Math.max(0, Math.floor(diffMs / 86400000));
+}
+
+/**
+ * Compute all derived live valuation metrics for a single holding.
+ */
+export function computeHoldingMetrics(
+  holding: Holding,
+  market: MarketSnapshot,
+  transactions: Transaction[]
+): HoldingMetrics {
+  const safeShares = Math.max(0, Number.isFinite(holding.shares) ? holding.shares : 0);
+  const safeCost = Math.max(0, Number.isFinite(holding.costBasis) ? holding.costBasis : 0);
+  const yesterdayNav = holding.yesterdayNav > 0 ? holding.yesterdayNav : holding.latestNav || 1;
+  const latestNav = holding.latestNav > 0 ? holding.latestNav : yesterdayNav;
+
+  const yesterdayMarketValue = safeShares * yesterdayNav;
+  const latestMarketValue = safeShares * latestNav;
+
+  const estimatedChangePct = calculateQdiiEstimatedChange(
+    market.ndxChangePct,
+    market.usdCnhChangePct,
+    holding.trackingBeta
+  );
+
+  let todayProfit = 0;
+  let todayProfitPct = 0;
+  let estimatedNav = latestNav;
+  let currentMarketValue = latestMarketValue;
+
+  if (holding.navStatus === 'updated') {
+    todayProfit = safeShares * (latestNav - yesterdayNav);
+    todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
+    estimatedNav = latestNav;
+    currentMarketValue = latestMarketValue;
+  } else {
+    todayProfit = yesterdayMarketValue * estimatedChangePct;
+    todayProfitPct = estimatedChangePct;
+    estimatedNav = yesterdayNav * (1 + estimatedChangePct);
+    currentMarketValue = yesterdayMarketValue + todayProfit;
+  }
+
+  // Sum pending (in-transit T+1/T+2) buy amounts for this holding
+  const pendingTxs = transactions.filter(
+    (t) => t.holdingId === holding.id && t.status === 'pending' && (t.type === 'buy' || t.type === 'dca')
+  );
+  const pendingAmount = pendingTxs.reduce((acc, t) => acc + Math.max(0, t.amount), 0);
+  const pendingSharesEst = estimatedNav > 0 ? pendingAmount / estimatedNav : 0;
+
+  const holdingProfit = currentMarketValue - safeCost;
+  const holdingProfitPct = safeCost > 0 ? holdingProfit / safeCost : 0;
+  const totalProfit = holdingProfit + (Number.isFinite(holding.realizedProfit) ? holding.realizedProfit : 0);
+
+  return {
+    yesterdayMarketValue,
+    latestMarketValue,
+    estimatedNav,
+    estimatedChangePct,
+    todayProfit,
+    todayProfitPct,
+    currentMarketValue,
+    pendingAmount,
+    pendingSharesEst,
+    holdingProfit,
+    holdingProfitPct,
+    totalProfit,
+    daysSinceLastDca: daysBetween(holding.lastDcaDate),
+  };
+}
+
+/**
+ * Aggregate metrics across a list of holdings (all accounts or filtered account).
+ */
+export function computePortfolioSummary(
+  holdings: Holding[],
+  market: MarketSnapshot,
+  transactions: Transaction[],
+  terminalDate: Date = new Date()
+): PortfolioSummary {
+  let confirmedMarketValue = 0;
+  let pendingAmount = 0;
+  let totalCostBasis = 0;
+  let yesterdayTotalMv = 0;
+  let todayProfit = 0;
+  let realizedProfit = 0;
+  let allUpdated = holdings.length > 0;
+
+  for (const h of holdings) {
+    const m = computeHoldingMetrics(h, market, transactions);
+    confirmedMarketValue += m.currentMarketValue;
+    pendingAmount += m.pendingAmount;
+    totalCostBasis += Math.max(0, h.costBasis);
+    yesterdayTotalMv += m.yesterdayMarketValue;
+    todayProfit += m.todayProfit;
+    realizedProfit += Number.isFinite(h.realizedProfit) ? h.realizedProfit : 0;
+    if (h.navStatus !== 'updated') {
+      allUpdated = false;
+    }
+  }
+
+  const totalAsset = confirmedMarketValue + pendingAmount;
+  const holdingProfit = confirmedMarketValue - totalCostBasis;
+  const holdingProfitPct = totalCostBasis > 0 ? holdingProfit / totalCostBasis : 0;
+  const todayProfitPct = yesterdayTotalMv > 0 ? todayProfit / yesterdayTotalMv : 0;
+  const totalProfit = holdingProfit + realizedProfit;
+  const status: NavStatus = allUpdated ? 'updated' : 'estimated';
+
+  // Compute XIRR from transactions belonging to these holdings
+  const holdingIds = new Set(holdings.map((h) => h.id));
+  const relevantTxs = transactions.filter((t) => holdingIds.has(t.holdingId) && t.type !== 'adjust');
+
+  const cashFlows: CashFlow[] = [];
+  let netPrincipal = 0;
+
+  for (const tx of relevantTxs) {
+    const d = parseLocalDate(tx.date);
+    if (!d) continue;
+    if (tx.type === 'buy' || tx.type === 'dca' || tx.type === 'init') {
+      if (tx.amount > 0) {
+        cashFlows.push({ date: d, amount: -tx.amount });
+        netPrincipal += tx.amount;
+      }
+    } else if (tx.type === 'sell') {
+      if (tx.amount > 0) {
+        cashFlows.push({ date: d, amount: tx.amount });
+        netPrincipal -= tx.amount;
+      }
+    }
+  }
+
+  if (totalAsset > 0) {
+    cashFlows.push({ date: terminalDate, amount: totalAsset });
+  }
+
+  const xirr = calculateXIRR(cashFlows);
+
+  return {
+    totalAsset,
+    confirmedMarketValue,
+    pendingAmount,
+    totalCostBasis,
+    totalPrincipal: Math.max(0, netPrincipal),
+    todayProfit,
+    todayProfitPct,
+    holdingProfit,
+    holdingProfitPct,
+    realizedProfit,
+    totalProfit,
+    xirr,
+    status,
+  };
+}
+
+/**
+ * Calculate XIRR (extended internal rate of return) using Newton-Raphson with safe guards
+ * and bisection fallback if Newton diverges.
+ * Returns annualized decimal rate (e.g., 0.185 = 18.5%), or null when insufficient/divergent.
+ */
+export function calculateXIRR(cashFlows: CashFlow[], guess = 0.12): number | null {
+  const valid = cashFlows.filter(
+    (cf) => cf.date instanceof Date && !Number.isNaN(cf.date.getTime()) && Number.isFinite(cf.amount) && cf.amount !== 0
+  );
+
+  if (valid.length < 2) return null;
+
+  const hasPositive = valid.some((cf) => cf.amount > 0);
+  const hasNegative = valid.some((cf) => cf.amount < 0);
+  if (!hasPositive || !hasNegative) return null;
+
+  valid.sort((a, b) => a.date.getTime() - b.date.getTime());
+  const t0 = valid[0].date.getTime();
+  const totalDays = (valid[valid.length - 1].date.getTime() - t0) / 86400000;
+  // Too short a horizon produces wildly misleading annualized returns
+  if (totalDays < 7) return null;
+
+  const years = valid.map((cf) => (cf.date.getTime() - t0) / (86400000 * 365));
+
+  const npv = (rate: number): number => {
+    let sum = 0;
+    for (let i = 0; i < valid.length; i++) {
+      const denom = Math.pow(1 + rate, years[i]);
+      if (!Number.isFinite(denom) || denom === 0) return Number.NaN;
+      sum += valid[i].amount / denom;
+    }
+    return sum;
+  };
+
+  const dNpv = (rate: number): number => {
+    let sum = 0;
+    for (let i = 0; i < valid.length; i++) {
+      const denom = Math.pow(1 + rate, years[i] + 1);
+      if (!Number.isFinite(denom) || denom === 0) return Number.NaN;
+      sum -= (years[i] * valid[i].amount) / denom;
+    }
+    return sum;
+  };
+
+  // Phase 1: Newton-Raphson iterations
+  let rate = guess;
+  for (let i = 0; i < 60; i++) {
+    if (rate <= -0.9999 || rate > 20 || !Number.isFinite(rate)) break;
+    const f = npv(rate);
+    const df = dNpv(rate);
+    if (!Number.isFinite(f) || !Number.isFinite(df) || Math.abs(df) < 1e-12) break;
+    const nextRate = rate - f / df;
+    if (Math.abs(nextRate - rate) < 1e-7) {
+      if (Number.isFinite(nextRate) && nextRate > -0.99 && nextRate < 10) {
+        return nextRate;
+      }
+      break;
+    }
+    rate = nextRate;
+  }
+
+  // Phase 2: Bisection fallback across realistic annualized return bounds [-0.95, 5.0]
+  let low = -0.95;
+  let high = 5.0;
+  let fLow = npv(low);
+  const fHigh = npv(high);
+  if (!Number.isFinite(fLow) || !Number.isFinite(fHigh) || fLow * fHigh > 0) {
+    return null;
+  }
+
+  for (let i = 0; i < 80; i++) {
+    const mid = (low + high) / 2;
+    const fMid = npv(mid);
+    if (!Number.isFinite(fMid)) return null;
+    if (Math.abs(fMid) < 1e-6 || high - low < 1e-7) {
+      return mid;
+    }
+    if (fLow * fMid <= 0) {
+      high = mid;
+    } else {
+      low = mid;
+      fLow = fMid;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Calculator: Average down / top-up cost dilution calculator.
+ */
+export function calculateTopUpProjection(params: {
+  currentShares: number;
+  currentAvgCost: number;
+  currentNav: number;
+  addAmount?: number;
+  targetAvgCost?: number;
+  feeRate?: number;
+}) {
+  const { currentShares, currentAvgCost, currentNav, feeRate = 0.0012 } = params;
+  const safeNav = Math.max(0.0001, currentNav);
+  const safeShares = Math.max(0, currentShares);
+  const safeOldCost = safeShares * Math.max(0, currentAvgCost);
+  const effectiveNavRatio = 1 - Math.min(0.1, Math.max(0, feeRate));
+
+  if (typeof params.targetAvgCost === 'number' && params.targetAvgCost > 0) {
+    const target = params.targetAvgCost;
+    // Can only dilute toward safeNav (when target is between safeNav and currentAvgCost)
+    const denom = target * effectiveNavRatio - safeNav;
+    if (
+      (currentAvgCost > safeNav && target <= safeNav) ||
+      (currentAvgCost < safeNav && target >= safeNav) ||
+      Math.abs(denom) < 1e-6
+    ) {
+      return null;
+    }
+    const numerator = safeShares * (safeNav - (currentAvgCost * safeNav) / (target || 1));
+    // Solve: (oldCost + A) / (oldShares + A * eff / nav) = target
+    // oldCost + A = target * oldShares + A * target * eff / nav
+    // A * (1 - target * eff / nav) = target * oldShares - oldCost
+    const factor = 1 - (target * effectiveNavRatio) / safeNav;
+    const rhs = target * safeShares - safeOldCost;
+    if (Math.abs(factor) < 1e-8) return null;
+    const requiredAmount = rhs / factor;
+    if (!Number.isFinite(requiredAmount) || requiredAmount <= 0 || Number.isNaN(numerator)) {
+      return null;
+    }
+    const addedShares = (requiredAmount * effectiveNavRatio) / safeNav;
+    const newShares = safeShares + addedShares;
+    const newCostBasis = safeOldCost + requiredAmount;
+    const newAvgCost = newCostBasis / newShares;
+    const newReturnPct = (safeNav - newAvgCost) / newAvgCost;
+    return {
+      addAmount: roundTo(requiredAmount, 2),
+      addedShares: roundTo(addedShares, 4),
+      newShares: roundTo(newShares, 4),
+      newAvgCost: roundTo(newAvgCost, 4),
+      newReturnPct,
+    };
+  }
+
+  const addAmount = Math.max(0, params.addAmount ?? 0);
+  const addedShares = (addAmount * effectiveNavRatio) / safeNav;
+  const newShares = safeShares + addedShares;
+  const newCostBasis = safeOldCost + addAmount;
+  const newAvgCost = newShares > 0 ? newCostBasis / newShares : 0;
+  const newReturnPct = newAvgCost > 0 ? (safeNav - newAvgCost) / newAvgCost : 0;
+
+  return {
+    addAmount: roundTo(addAmount, 2),
+    addedShares: roundTo(addedShares, 4),
+    newShares: roundTo(newShares, 4),
+    newAvgCost: roundTo(newAvgCost, 4),
+    newReturnPct,
+  };
+}
+
+/**
+ * Calculator: Required rebound % to break even from a given loss %.
+ * Input lossPct as positive percentage number (e.g., 15 means -15% loss).
+ */
+export function calculateBreakEvenGain(lossPctAbs: number): number | null {
+  if (!Number.isFinite(lossPctAbs) || lossPctAbs <= 0) return 0;
+  if (lossPctAbs >= 99.9) return null;
+  const loss = lossPctAbs / 100;
+  return (loss / (1 - loss)) * 100;
+}
+
+/**
+ * Calculator: Long-term SIP (DCA) compound projection.
+ */
+export function calculateDcaCompound(params: {
+  amountPerPeriod: number;
+  periodsPerYear: number;
+  expectedAnnualReturnPct: number; // e.g. 12 for 12%
+  years: number;
+}) {
+  const { amountPerPeriod, periodsPerYear, expectedAnnualReturnPct, years } = params;
+  const safeAmt = Math.max(0, amountPerPeriod);
+  const n = Math.max(1, periodsPerYear);
+  const totalPeriods = Math.max(1, Math.round(years * n));
+  const r = expectedAnnualReturnPct / 100 / n;
+
+  const totalPrincipal = safeAmt * totalPeriods;
+  let futureValue = totalPrincipal;
+  if (Math.abs(r) > 1e-8) {
+    futureValue = safeAmt * ((Math.pow(1 + r, totalPeriods) - 1) / r) * (1 + r);
+  }
+
+  const series: Array<{ year: number; principal: number; value: number }> = [];
+  for (let y = 1; y <= Math.max(1, Math.round(years)); y++) {
+    const p = y * n;
+    const prin = safeAmt * p;
+    const fv = Math.abs(r) > 1e-8 ? safeAmt * ((Math.pow(1 + r, p) - 1) / r) * (1 + r) : prin;
+    series.push({
+      year: y,
+      principal: Math.round(prin),
+      value: Math.round(fv),
+    });
+  }
+
+  return {
+    totalPrincipal: roundTo(totalPrincipal, 2),
+    futureValue: roundTo(futureValue, 2),
+    totalProfit: roundTo(futureValue - totalPrincipal, 2),
+    multiple: totalPrincipal > 0 ? futureValue / totalPrincipal : 1,
+    series,
+  };
+}
+
+export function roundTo(value: number, decimals = 2): number {
+  const factor = Math.pow(10, decimals);
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+export function parseLocalDate(dateStr: string): Date | null {
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+export function formatDateISO(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}

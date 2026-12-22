@@ -1,0 +1,97 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-app: #F4F4F2;
+  --bg-card: #FFFFFF;
+  --bg-trough: #ECECE9;
+  --border-hairline: #EAEAE6;
+  --border-micro: rgba(0, 0, 0, 0.035);
+  --text-primary: #111111;
+  --text-secondary: #8A8A86;
+  --text-tertiary: #B0B0AA;
+
+  /* Accent */
+  --avocado: #C7E96E;
+  --avocado-soft: #EAF6C9;
+  --avocado-ink: #1D3B0A;
+  --cream: #FCE89C;
+  --cream-ink: #5C4406;
+
+  /* Default Domestic: Soft Coral Red Up / Forest Green Down */
+  --color-up: #EF5B5B;
+  --color-up-bg: #FCE8E8;
+  --color-up-ink: #B32626;
+  --color-down: #2E9E5B;
+  --color-down-bg: #E6F5EC;
+  --color-down-ink: #1B683A;
+}
+
+/* Overseas Avocado Mode: Avocado/Moss Green Up / Coral Red Down */
+.color-us {
+  --color-up: #4D7C0F;
+  --color-up-bg: #EAF6C9;
+  --color-up-ink: #1D3B0A;
+  --color-down: #EF5B5B;
+  --color-down-bg: #FCE8E8;
+  --color-down-ink: #B32626;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+}
+
+.soft-card {
+  background-color: #FFFFFF;
+  border: 1px solid rgba(0, 0, 0, 0.03);
+  box-shadow: 0 2px 10px rgba(17, 17, 17, 0.025);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@keyframes scanLine {
+  0% { transform: translateY(0%); }
+  50% { transform: translateY(100%); }
+  100% { transform: translateY(0%); }
+}
+.animate-scan {
+  animation: scanLine 1.8s ease-in-out infinite;
+}
+
+/* Tactile clean input styling */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}

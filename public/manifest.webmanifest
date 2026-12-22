@@ -1,0 +1,18 @@
+{
+  "name": "纳指宝 - 纳指100基金持仓估值助手",
+  "short_name": "纳指宝",
+  "description": "多平台纳指100指数基金持仓汇总、定投记录与每日实时估值追踪工具",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F6FA",
+  "theme_color": "#2F6BFF",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
