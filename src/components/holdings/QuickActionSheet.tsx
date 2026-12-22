@@ -883,6 +883,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                         className="px-2 py-1.5 rounded-xl bg-[#F4F4F2] text-[#111111] font-semibold"
                       >
                         <option value="qdii_us">美股/QDII</option>
+                        <option value="qdii_global">海外/全球QDII</option>
                         <option value="a_share">A股</option>
                         <option value="hk">港股</option>
                         <option value="gold">黄金</option>
@@ -974,11 +975,21 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                       </div>
                     )}
                     {!it.profitMissing &&
-                      it.dailyProfitHint !== null &&
-                      it.dailyProfitHint !== undefined && (
-                        <div className="mt-1 text-[9.5px] text-[#8A8A86] tabular">
-                          参考昨日/日收益：{it.dailyProfitHint >= 0 ? '+' : ''}
-                          {it.dailyProfitHint.toFixed(2)}（未计入持有收益）
+                      ((it.dailyProfitHint !== null && it.dailyProfitHint !== undefined) ||
+                        (it.totalProfitHint !== null && it.totalProfitHint !== undefined)) && (
+                        <div className="mt-1 text-[9.5px] text-[#8A8A86] tabular flex flex-wrap gap-x-2">
+                          {it.dailyProfitHint !== null && it.dailyProfitHint !== undefined && (
+                            <span>
+                              日收益：{it.dailyProfitHint >= 0 ? '+' : ''}
+                              {it.dailyProfitHint.toFixed(2)}
+                            </span>
+                          )}
+                          {it.totalProfitHint !== null && it.totalProfitHint !== undefined && (
+                            <span>
+                              累计收益：{it.totalProfitHint >= 0 ? '+' : ''}
+                              {it.totalProfitHint.toFixed(2)}
+                            </span>
+                          )}
                         </div>
                       )}
                   </div>

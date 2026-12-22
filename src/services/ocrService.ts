@@ -3,7 +3,7 @@ import type { OcrParsedItem } from '../types';
 import { FUND_PRESETS } from '../utils/fundCatalog';
 import { inferMarketType } from '../utils/marketRules';
 import { runOfflineChineseOcr } from './offlineOcr';
-import { extractShareClass, parseOcrLayout } from '../utils/ocrLayoutParser';
+import { cleanOcrFundName, extractShareClass, parseOcrLayout } from '../utils/ocrLayoutParser';
 import { searchFundsEastmoney } from './marketApi';
 
 /**
@@ -420,7 +420,8 @@ export async function recognizeHoldingsOffline(
 
   const matchedItems = await Promise.all(
     layout.rows.map(async (row, idx): Promise<OcrParsedItem> => {
-      const matched = await matchFundCodeWithShareClass(row.fund_name, row.fund_code);
+      const cleanedName = cleanOcrFundName(row.fund_name);
+      const matched = await matchFundCodeWithShareClass(cleanedName, row.fund_code);
       const classMismatch =
         Boolean(row.share_class && matched.matchedShareClass && row.share_class !== matched.matchedShareClass);
       const finalCode = classMismatch ? '' : matched.code;
@@ -429,7 +430,7 @@ export async function recognizeHoldingsOffline(
       return {
         id: `ocr-local-${Date.now()}-${idx}`,
         selected: !row.amountMissing,
-        fundName: row.fund_name,
+        fundName: cleanedName,
         fundCode: finalCode,
         marketType: matched.marketType,
         accountName: defaultAccount,
@@ -437,6 +438,7 @@ export async function recognizeHoldingsOffline(
         holdingProfit: row.hold_profit ?? 0,
         profitMissing: row.profitMissing,
         dailyProfitHint: row.daily_profit,
+        totalProfitHint: row.total_profit,
         confidence: finalConf,
       };
     })

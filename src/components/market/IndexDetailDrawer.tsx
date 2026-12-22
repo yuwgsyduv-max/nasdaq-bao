@@ -128,7 +128,7 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
       title={quote ? `${quote.name}` : '行情详情'}
       subtitle={
         quote
-          ? `${quote.symbol}${quote.unit ? ` · ${quote.unit}` : ''}${quote.tag ? ` · ${quote.tag}` : ''} · ${SOURCE_LABEL[quote.source]} · ${quote.statusLabel}`
+          ? `${quote.secid || quote.symbol}${quote.officialName ? ` (${quote.officialName})` : ''}${quote.unit ? ` · ${quote.unit}` : ''} · ${quote.source === 'eastmoney' ? '东财' : SOURCE_LABEL[quote.source]} · ${quote.statusLabel}`
           : undefined
       }
       footer={

@@ -1,6 +1,6 @@
 export type TabId = 'holdings' | 'market' | 'profit' | 'tools';
 
-export type MarketType = 'a_share' | 'hk' | 'qdii_us' | 'gold' | 'bond';
+export type MarketType = 'a_share' | 'hk' | 'qdii_us' | 'qdii_global' | 'gold' | 'bond';
 export type MarketTabFilter = 'all' | 'qdii_us' | 'a_share' | 'hk' | 'gold_bond';
 
 export type ColorScheme = 'cn' | 'us';
@@ -47,8 +47,11 @@ export interface CoreIndexQuote {
   statusLabel: string; // HH:mm when trading, 已收盘 · MM-DD when closed
   isTrading: boolean;
   source: 'eastmoney' | 'tencent' | 'sina' | 'unavailable';
+  secid?: string;
+  officialName?: string; // Eastmoney f58
+  mappingMismatch?: boolean;
   unit?: string;
-  tag?: string; // e.g. '国内金' / '国际金' / 'NDX非综合'
+  tag?: string; // e.g. '指数' / '汇率' / '国内金' / '国际金'
   error?: string;
 }
 
@@ -264,6 +267,7 @@ export interface OcrRawFundItem {
   hold_amount: number;
   hold_profit: number | null;
   daily_profit?: number | null;
+  total_profit?: number | null;
 }
 
 export interface OcrParsedItem {
@@ -277,6 +281,7 @@ export interface OcrParsedItem {
   holdingProfit: number;
   profitMissing?: boolean;
   dailyProfitHint?: number | null;
+  totalProfitHint?: number | null;
   confidence: number;
 }
 

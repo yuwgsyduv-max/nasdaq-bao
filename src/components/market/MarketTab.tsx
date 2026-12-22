@@ -135,7 +135,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   // Featured index for the ArcGauge drawdown thermometer
   const featuredIndex = useMemo(() => {
-    const all = market.indices || [];
+    const all = (market.indices || []).filter((i) => i.source === 'eastmoney' && i.price > 0 && !i.error && !i.mappingMismatch);
     if (all.length === 0) return undefined;
     if (activeMarket === 'a_share') return all.find((i) => i.id === 'csi300') || all.find((i) => i.id === 'sse') || all[0];
     if (activeMarket === 'hk') return all.find((i) => i.id === 'hstech') || all.find((i) => i.id === 'hsi') || all[0];
@@ -174,16 +174,14 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   const dataSourceBadge =
     market.dataSource === 'eastmoney'
-      ? '主源: 东方财富'
-      : market.dataSource === 'tencent+sina'
-        ? '备源: 腾讯 + 新浪'
-        : market.dataSource === 'manual'
-          ? '已手动校准'
-          : market.dataSource === 'error'
-            ? '行情拉取失败'
-            : isRefreshing
-              ? '正在拉取实时源...'
-              : '部分源可用';
+      ? '东方财富实时源'
+      : market.dataSource === 'manual'
+        ? '已手动校准'
+        : market.dataSource === 'error'
+          ? '东财拉取失败'
+          : isRefreshing
+            ? '正在拉取东方财富...'
+            : '东财部分可用';
 
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
@@ -404,64 +402,125 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               </div>
             )}
             <div className="grid grid-cols-2 gap-2">
-              {visibleIndices.map((idx) => (
-                <motion.button
-                  key={idx.id}
-                  type="button"
-                  whileTap={{ scale: 0.96 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSelectedQuote(idx);
-                  }}
-                  className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between gap-1.5"
-                >
-                  <div className="space-y-0.5 w-full">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[12.5px] font-bold text-[#111111] leading-tight whitespace-nowrap">
-                        {idx.name}
-                      </span>
-                      <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
-                        {SOURCE_LABEL[idx.source]}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 flex-wrap">
-                      <span className="text-[9.5px] text-[#8A8A86] tabular">
-                        {idx.symbol}
-                        {idx.unit ? ` · ${idx.unit}` : ''}
-                      </span>
-                      {idx.tag && (
-                        <span className="shrink-0 text-[8.5px] px-1 py-[0.5px] rounded bg-[#ECECE9] text-[#555550] font-bold leading-tight">
-                          {idx.tag}
+              {visibleIndices.map((idx) => {
+                const isFailed = idx.source === 'unavailable' || Boolean(idx.error) || Boolean(idx.mappingMismatch);
+                const isEastmoneyOk = idx.source === 'eastmoney' && !isFailed;
+
+                if (isFailed) {
+                  return (
+                    <div
+                      key={idx.id}
+                      className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between gap-2 border border-[#EF5B5B]/30 bg-[#FFF8F8]"
+                    >
+                      <div className="space-y-0.5 w-full">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[12.5px] font-bold text-[#111111] leading-tight whitespace-nowrap">
+                            {idx.name}
+                          </span>
+                          <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#FCE8E8] text-[#9E2A2B] font-bold">
+                            {idx.mappingMismatch ? '映射异常' : '失败'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span className="text-[9.5px] text-[#8A8A86] tabular">
+                            {idx.secid || idx.symbol}
+                          </span>
+                          {idx.tag && (
+                            <span className="shrink-0 text-[8.5px] px-1 py-[0.5px] rounded bg-[#ECECE9] text-[#555550] font-bold leading-tight">
+                              {idx.tag}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="text-[10px] font-semibold text-[#9E2A2B] leading-snug line-clamp-2">
+                        {idx.error || '东财行情拉取失败'}
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1 border-t border-[#EF5B5B]/15">
+                        <span className="text-[9px] text-[#8A8A86] tabular">
+                          {idx.officialName ? `f58: ${idx.officialName}` : '无有效数据'}
                         </span>
-                      )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void refreshValuation();
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-[#9E2A2B] text-white text-[9.5px] font-bold"
+                        >
+                          重试
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  );
+                }
 
-                  <div className="flex items-baseline justify-between tabular">
-                    <span className="text-[15px] font-extrabold text-[#111111]">
-                      {formatIndexPrice(idx)}
-                    </span>
-                    <span
-                      className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none"
-                      style={getTrendBadgeStyle(idx.changePct)}
-                    >
-                      {formatPercent(idx.changePct)}
-                    </span>
-                  </div>
+                return (
+                  <motion.button
+                    key={idx.id}
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedQuote(idx);
+                    }}
+                    className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between gap-1.5"
+                  >
+                    <div className="space-y-0.5 w-full">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[12.5px] font-bold text-[#111111] leading-tight whitespace-nowrap">
+                          {idx.name}
+                        </span>
+                        {isEastmoneyOk ? (
+                          <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-semibold">
+                            {SOURCE_LABEL[idx.source]}
+                          </span>
+                        ) : (
+                          <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
+                            {SOURCE_LABEL[idx.source]}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <span className="text-[9.5px] text-[#8A8A86] tabular">
+                          {idx.symbol}
+                          {idx.unit ? ` · ${idx.unit}` : ''}
+                        </span>
+                        {idx.tag && (
+                          <span className="shrink-0 text-[8.5px] px-1 py-[0.5px] rounded bg-[#ECECE9] text-[#555550] font-bold leading-tight">
+                            {idx.tag}
+                          </span>
+                        )}
+                      </div>
+                    </div>
 
-                  <div className="flex items-center justify-between text-[9.5px] text-[#8A8A86] tabular pt-1 border-t border-black/[0.04]">
-                    <span>昨收 {formatPrevClose(idx)}</span>
-                    <span
-                      className={`inline-flex items-center gap-1 font-semibold ${
-                        idx.isTrading ? 'text-[#1D3B0A]' : 'text-[#8A8A86]'
-                      }`}
-                    >
-                      {idx.isTrading && <span className="w-1.5 h-1.5 rounded-full bg-[#2E9E5B]" />}
-                      {idx.statusLabel}
-                    </span>
-                  </div>
-                </motion.button>
-              ))}
+                    <div className="flex items-baseline justify-between tabular">
+                      <span className="text-[15px] font-extrabold text-[#111111]">
+                        {formatIndexPrice(idx)}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none"
+                        style={getTrendBadgeStyle(idx.changePct)}
+                      >
+                        {formatPercent(idx.changePct)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[9.5px] text-[#8A8A86] tabular pt-1 border-t border-black/[0.04]">
+                      <span>昨收 {formatPrevClose(idx)}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 font-semibold ${
+                          idx.isTrading ? 'text-[#1D3B0A]' : 'text-[#8A8A86]'
+                        }`}
+                      >
+                        {idx.isTrading && <span className="w-1.5 h-1.5 rounded-full bg-[#2E9E5B]" />}
+                        {idx.statusLabel}
+                      </span>
+                    </div>
+                  </motion.button>
+                );
+              })}
             </div>
           </section>
         )}
@@ -502,7 +561,8 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               subLabel={`${featuredIndex.symbol} · ${formatIndexPrice(featuredIndex)}`}
             />
             <div className="mt-1 px-3 py-1 rounded-full bg-[#F4F4F2] text-[10px] text-[#6F6F6B] tabular text-center">
-              核对来源：{featuredIndex.symbol}（同实时点位标的）· {featuredIndex.highSource || '历史K线'}
+              核对来源：{featuredIndex.secid || featuredIndex.symbol}
+              {featuredIndex.officialName ? ` (${featuredIndex.officialName})` : ''} · {featuredIndex.highSource || '东财K线'}
               {featuredIndex.highDate ? ` · ${featuredIndex.highDate}` : ''}
             </div>
           </motion.section>

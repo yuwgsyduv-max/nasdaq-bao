@@ -156,7 +156,7 @@ async function httpGetText(
 }
 
 function getEndpointUrl(
-  kind: 'em-push2' | 'em-fund' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
+  kind: 'em-push2' | 'em-push2his' | 'em-fund' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
   path: string,
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
@@ -167,6 +167,10 @@ function getEndpointUrl(
       : proxyBaseUrl
         ? proxyBaseUrl.replace(/\/$/, '')
         : '/api/em-push2';
+    return { url: `${base}${path}`, headers: { Referer: 'https://quote.eastmoney.com/' } };
+  }
+  if (kind === 'em-push2his') {
+    const base = native ? 'https://push2his.eastmoney.com' : '/api/em-push2his';
     return { url: `${base}${path}`, headers: { Referer: 'https://quote.eastmoney.com/' } };
   }
   if (kind === 'em-fund') {
@@ -280,235 +284,6 @@ function verifiedChangePct(current: number, prevClose: number): number {
   return (current - prevClose) / prevClose;
 }
 
-function parseCompactCnTime(raw: string): { date: string; hhmm: string } {
-  const digits = raw.replace(/\D/g, '');
-  if (digits.length >= 12) {
-    return {
-      date: `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`,
-      hhmm: `${digits.slice(8, 10)}:${digits.slice(10, 12)}`,
-    };
-  }
-  return { date: '', hhmm: '' };
-}
-
-function parseSlashOrDashDateTime(raw: string): { date: string; hhmm: string } {
-  const normalized = raw.trim().replace(/\//g, '-');
-  const m = normalized.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/);
-  if (m) return { date: m[1], hhmm: m[2] };
-  return { date: '', hhmm: '' };
-}
-
-// =========================================================================
-// DEDICATED PER-MARKET PARSERS (Strictly NO shared array index assumptions)
-// =========================================================================
-
-function parseEastmoneyIndexRow(
-  row: { f12?: string; f14?: string; f2?: number | string; f3?: number | string; f18?: number | string; f124?: number },
-  def: { id: CoreIndexId; symbol: string; name: string; marketType: MarketType; kind: 'a_share' | 'hk' | 'us' | 'au9999' | 'fx_24h'; unit?: string; tag?: string }
-): CoreIndexQuote | null {
-  const price = Number(row.f2);
-  const prevClose = Number(row.f18);
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
-    return null;
-  }
-  const changePct = verifiedChangePct(price, prevClose);
-  const dt = row.f124 ? new Date(row.f124 * 1000) : new Date();
-  const tz = def.kind === 'us' ? 'America/New_York' : 'Asia/Shanghai';
-  const dateFmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(dt);
-  const timeFmt = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false }).format(dt);
-  const session = computeSessionStatus(def.kind, dateFmt, timeFmt);
-
-  return {
-    id: def.id,
-    symbol: def.symbol,
-    name: def.name,
-    marketType: def.marketType,
-    price,
-    prevClose,
-    allTimeHigh: 0, // populated strictly from real K-line history
-    changePct,
-    quoteTime: `${dateFmt} ${timeFmt}`,
-    quoteDate: dateFmt,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'eastmoney',
-    unit: def.unit,
-    tag: def.tag,
-  };
-}
-
-function parseTencentAShareIndex(
-  parts: string[],
-  id: CoreIndexId,
-  symbol: string,
-  name: string
-): CoreIndexQuote | null {
-  const price = parseFloat(parts[3]);
-  const prevClose = parseFloat(parts[4]);
-  const { date, hhmm } = parseCompactCnTime(parts[30] || '');
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('a_share', date, hhmm);
-  return {
-    id,
-    symbol,
-    name,
-    marketType: 'a_share',
-    price,
-    prevClose,
-    allTimeHigh: 0,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm}`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'tencent',
-  };
-}
-
-function parseTencentHkIndex(
-  parts: string[],
-  id: CoreIndexId,
-  symbol: string,
-  name: string
-): CoreIndexQuote | null {
-  const price = parseFloat(parts[3]);
-  const prevClose = parseFloat(parts[4]);
-  const high52w = parseFloat(parts[48]);
-  const { date, hhmm } = parseSlashOrDashDateTime(parts[30] || '');
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('hk', date, hhmm);
-  return {
-    id,
-    symbol,
-    name,
-    marketType: 'hk',
-    price,
-    prevClose,
-    allTimeHigh: Number.isFinite(high52w) && high52w > 0 ? high52w : 0,
-    highSource: Number.isFinite(high52w) && high52w > 0 ? '腾讯52周高点' : undefined,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm}`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'tencent',
-  };
-}
-
-function parseTencentUsIndex(
-  parts: string[],
-  id: CoreIndexId,
-  symbol: string,
-  name: string,
-  tag?: string
-): CoreIndexQuote | null {
-  const price = parseFloat(parts[3]);
-  const prevClose = parseFloat(parts[4]);
-  const high52w = parseFloat(parts[48]);
-  const { date, hhmm } = parseSlashOrDashDateTime(parts[30] || '');
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('us', date, hhmm);
-  return {
-    id,
-    symbol,
-    name,
-    marketType: 'qdii_us',
-    price,
-    prevClose,
-    allTimeHigh: Number.isFinite(high52w) && high52w > 0 ? high52w : 0,
-    highSource: Number.isFinite(high52w) && high52w > 0 ? '腾讯52周高点' : undefined,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm} EST`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'tencent',
-    tag,
-  };
-}
-
-function parseTencentInternationalGold(parts: string[]): CoreIndexQuote | null {
-  const price = parseFloat(parts[0]);
-  const prevClose = parseFloat(parts[7]);
-  const hhmm = (parts[6] || '').slice(0, 5);
-  const date = parts[12] || '';
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('fx_24h', date, hhmm);
-  return {
-    id: 'xau',
-    symbol: 'XAU',
-    name: '伦敦金 (国际)',
-    marketType: 'gold',
-    price,
-    prevClose,
-    allTimeHigh: 0,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm}`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'tencent',
-    unit: 'USD/oz',
-    tag: '国际金',
-  };
-}
-
-function parseSinaOffshoreFx(parts: string[]): CoreIndexQuote | null {
-  const hhmm = (parts[0] || '').slice(0, 5);
-  const price = parseFloat(parts[1]);
-  const prevClose = parseFloat(parts[3]);
-  const high52w = parseFloat(parts[14]);
-  const date = parts[17] || '';
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('fx_24h', date, hhmm);
-  return {
-    id: 'usdcnh',
-    symbol: 'USD/CNH',
-    name: '离岸人民币',
-    marketType: 'qdii_us',
-    price,
-    prevClose,
-    allTimeHigh: Number.isFinite(high52w) && high52w > 0 ? high52w : 0,
-    highSource: Number.isFinite(high52w) && high52w > 0 ? '新浪52周高点' : undefined,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm}`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'sina',
-    tag: '汇率',
-  };
-}
-
-function parseSinaShanghaiGold(parts: string[]): CoreIndexQuote | null {
-  const price = parseFloat(parts[0]);
-  const prevClose = parseFloat(parts[7]);
-  const hhmm = (parts[6] || '').slice(0, 5);
-  const date = parts[12] || '';
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) return null;
-  const session = computeSessionStatus('au9999', date, hhmm);
-  return {
-    id: 'au9999',
-    symbol: 'Au99.99',
-    name: '上海金 (国内)',
-    marketType: 'gold',
-    price,
-    prevClose,
-    allTimeHigh: 0,
-    changePct: verifiedChangePct(price, prevClose),
-    quoteTime: `${date} ${hhmm}`,
-    quoteDate: date,
-    statusLabel: session.statusLabel,
-    isTrading: session.isTrading,
-    source: 'sina',
-    unit: '元/克',
-    tag: '国内金',
-  };
-}
-
-// =========================================================================
-// REAL HISTORICAL K-LINE HIGH FETCHERS (Zero hardcoded ATH like 22191.1!)
-// =========================================================================
 
 interface HistoricalHighInfo {
   high: number;
@@ -516,162 +291,466 @@ interface HistoricalHighInfo {
   highSource: string;
 }
 
-const TENCENT_KLINE_MAP: Partial<Record<CoreIndexId, string>> = {
-  ndx: 'us.NDX',
-  spx: 'us.INX',
-  sse: 'sh000001',
-  csi300: 'sh000300',
-  chinext: 'sz399006',
-  star50: 'sh000688',
-  hsi: 'hkHSI',
-  hstech: 'hkHSTECH',
-};
-
-async function fetchTencentKlineHigh(
-  indexId: CoreIndexId,
-  klineSymbol: string,
-  ts: number
-): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
-  const endpoint = klineSymbol.startsWith('us.') ? 'usfqkline' : 'fqkline';
-  const ep = getEndpointUrl(
-    'qq-kline',
-    `/appstock/app/${endpoint}/get?param=${encodeURIComponent(klineSymbol)},day,,,500,qfq&r=${ts}`
-  );
-  const url = ep.url;
-  try {
-    const res = await httpGetText(url, { headers: ep.headers, timeoutMs: 6500 });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const rawJson = JSON.parse(res.text) as {
-      data?: Record<string, { qfqday?: string[][]; day?: string[][] }>;
-    };
-    const node = rawJson?.data?.[klineSymbol];
-    const rows = node?.qfqday || node?.day || [];
-    let bestHigh = 0;
-    let bestDate = '';
-    for (const r of rows) {
-      if (r.length < 4) continue;
-      const h = parseFloat(r[3]);
-      if (Number.isFinite(h) && h > bestHigh) {
-        bestHigh = h;
-        bestDate = String(r[0]);
-      }
-    }
-    const ok = bestHigh > 0;
-    return {
-      id: indexId,
-      info: ok ? { high: bestHigh, highDate: bestDate, highSource: '腾讯K线(500日)' } : null,
-      log: {
-        id: `kline-${indexId}-${ts}`,
-        timestamp: formatShortTime(),
-        source: `腾讯历史K线 ${klineSymbol} [${transportTag()}]`,
-        url,
-        status: res.status,
-        rawPreview: res.text.slice(0, 180),
-        parsedSummary: ok ? `近${rows.length}日最高 ${bestHigh} (${bestDate})` : '未解析到有效K线高点',
-        ok,
-      },
-    };
-  } catch (err) {
-    return {
-      id: indexId,
-      info: null,
-      log: {
-        id: `kline-${indexId}-${ts}`,
-        timestamp: formatShortTime(),
-        source: `腾讯历史K线 ${klineSymbol} [${transportTag()}]`,
-        url,
-        status: 'ERR',
-        rawPreview: describeError(err),
-        parsedSummary: '历史K线前高拉取失败',
-        ok: false,
-      },
-    };
-  }
-}
-
-async function fetchSinaGoldKlineHigh(
-  indexId: 'au9999' | 'xau',
-  ts: number
-): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
-  const path =
-    indexId === 'au9999'
-      ? '/futures/api/jsonp.php/var%20x=/InnerFuturesNewService.getDailyKLine?symbol=AU0'
-      : '/futures/api/jsonp.php/var%20x=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU';
-  const ep = getEndpointUrl('sina-kline', path);
-  try {
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 7000 });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const match = res.text.match(/var\s+x=\((\[[\s\S]*\])\);?/);
-    if (!match) throw new Error('JSONP解析异常');
-    const arr = JSON.parse(match[1]) as Array<Record<string, string>>;
-    const recent = arr.slice(-500);
-    let bestHigh = 0;
-    let bestDate = '';
-    for (const row of recent) {
-      const h = parseFloat(row.high || row.h || '');
-      const d = String(row.date || row.d || '');
-      if (Number.isFinite(h) && h > bestHigh) {
-        bestHigh = h;
-        bestDate = d;
-      }
-    }
-    const ok = bestHigh > 0;
-    return {
-      id: indexId,
-      info: ok ? { high: bestHigh, highDate: bestDate, highSource: indexId === 'au9999' ? '新浪沪金K线(500日)' : '新浪伦敦金K线(500日)' } : null,
-      log: {
-        id: `kline-${indexId}-${ts}`,
-        timestamp: formatShortTime(),
-        source: `新浪黄金K线 ${indexId.toUpperCase()} [${transportTag()}]`,
-        url: ep.url,
-        status: res.status,
-        rawPreview: res.text.slice(0, 180),
-        parsedSummary: ok ? `近${recent.length}日最高 ${bestHigh} (${bestDate})` : '未解析到有效黄金K线高点',
-        ok,
-      },
-    };
-  } catch (err) {
-    return {
-      id: indexId,
-      info: null,
-      log: {
-        id: `kline-${indexId}-${ts}`,
-        timestamp: formatShortTime(),
-        source: `新浪黄金K线 ${indexId.toUpperCase()} [${transportTag()}]`,
-        url: ep.url,
-        status: 'ERR',
-        rawPreview: describeError(err),
-        parsedSummary: '黄金历史K线前高拉取失败',
-        ok: false,
-      },
-    };
-  }
-}
-
-const EM_TARGET_DEFS: Array<{
+export interface EastmoneyTargetDef {
   secid: string;
   id: CoreIndexId;
   symbol: string;
   name: string;
   marketType: MarketType;
   kind: 'a_share' | 'hk' | 'us' | 'au9999' | 'fx_24h';
+  expectedNameKeywords: string[];
+  forbiddenNameKeywords?: string[];
   unit?: string;
   tag?: string;
-}> = [
-  { secid: '100.NDX', id: 'ndx', symbol: 'NDX', name: '纳斯达克100', marketType: 'qdii_us', kind: 'us', tag: 'NDX' },
-  { secid: '100.SPX', id: 'spx', symbol: 'SPX', name: '标普500', marketType: 'qdii_us', kind: 'us', tag: '指数' },
-  { secid: '133.USDCNH', id: 'usdcnh', symbol: 'USD/CNH', name: '离岸人民币', marketType: 'qdii_us', kind: 'fx_24h', tag: '汇率' },
-  { secid: '1.000001', id: 'sse', symbol: '000001', name: '上证指数', marketType: 'a_share', kind: 'a_share' },
-  { secid: '1.000300', id: 'csi300', symbol: '000300', name: '沪深300', marketType: 'a_share', kind: 'a_share' },
-  { secid: '0.399006', id: 'chinext', symbol: '399006', name: '创业板指', marketType: 'a_share', kind: 'a_share' },
-  { secid: '1.000688', id: 'star50', symbol: '000688', name: '科创50', marketType: 'a_share', kind: 'a_share' },
-  { secid: '100.HSI', id: 'hsi', symbol: 'HSI', name: '恒生指数', marketType: 'hk', kind: 'hk' },
-  { secid: '124.HSTECH', id: 'hstech', symbol: 'HSTECH', name: '恒生科技', marketType: 'hk', kind: 'hk' },
-  { secid: '118.AU9999', id: 'au9999', symbol: 'Au99.99', name: '上海金 (国内)', marketType: 'gold', kind: 'au9999', unit: '元/克', tag: '国内金' },
-  { secid: '122.XAU', id: 'xau', symbol: 'XAU', name: '伦敦金 (国际)', marketType: 'gold', kind: 'fx_24h', unit: 'USD/oz', tag: '国际金' },
+}
+
+/**
+ * Unified Eastmoney official secid mapping.
+ * IMPORTANT: Nasdaq-100 MUST be `100.NDX100` (NOT `100.NDX`, which is Nasdaq Composite!).
+ */
+export const EM_TARGET_DEFS: EastmoneyTargetDef[] = [
+  {
+    secid: '100.NDX100',
+    id: 'ndx',
+    symbol: 'NDX100',
+    name: '纳斯达克100',
+    marketType: 'qdii_us',
+    kind: 'us',
+    expectedNameKeywords: ['纳斯达克100', '纳指100', 'NDX100'],
+    forbiddenNameKeywords: ['综合'],
+    tag: '指数',
+  },
+  {
+    secid: '100.SPX',
+    id: 'spx',
+    symbol: 'SPX',
+    name: '标普500',
+    marketType: 'qdii_us',
+    kind: 'us',
+    expectedNameKeywords: ['标普500', '标普', 'SPX'],
+    tag: '指数',
+  },
+  {
+    secid: '133.USDCNH',
+    id: 'usdcnh',
+    symbol: 'USD/CNH',
+    name: '离岸人民币',
+    marketType: 'qdii_us',
+    kind: 'fx_24h',
+    expectedNameKeywords: ['离岸人民币', 'USDCNH', '美元兑离岸'],
+    tag: '汇率',
+  },
+  {
+    secid: '1.000001',
+    id: 'sse',
+    symbol: '000001',
+    name: '上证指数',
+    marketType: 'a_share',
+    kind: 'a_share',
+    expectedNameKeywords: ['上证指数', '上证'],
+    tag: '指数',
+  },
+  {
+    secid: '1.000300',
+    id: 'csi300',
+    symbol: '000300',
+    name: '沪深300',
+    marketType: 'a_share',
+    kind: 'a_share',
+    expectedNameKeywords: ['沪深300'],
+    tag: '指数',
+  },
+  {
+    secid: '0.399006',
+    id: 'chinext',
+    symbol: '399006',
+    name: '创业板指',
+    marketType: 'a_share',
+    kind: 'a_share',
+    expectedNameKeywords: ['创业板指', '创业板'],
+    tag: '指数',
+  },
+  {
+    secid: '1.000688',
+    id: 'star50',
+    symbol: '000688',
+    name: '科创50',
+    marketType: 'a_share',
+    kind: 'a_share',
+    expectedNameKeywords: ['科创50'],
+    tag: '指数',
+  },
+  {
+    secid: '100.HSI',
+    id: 'hsi',
+    symbol: 'HSI',
+    name: '恒生指数',
+    marketType: 'hk',
+    kind: 'hk',
+    expectedNameKeywords: ['恒生指数', '恒生'],
+    forbiddenNameKeywords: ['科技', '国企'],
+    tag: '指数',
+  },
+  {
+    secid: '124.HSTECH',
+    id: 'hstech',
+    symbol: 'HSTECH',
+    name: '恒生科技',
+    marketType: 'hk',
+    kind: 'hk',
+    expectedNameKeywords: ['恒生科技', 'HSTECH'],
+    tag: '指数',
+  },
+  {
+    secid: '118.AU9999',
+    id: 'au9999',
+    symbol: 'Au99.99',
+    name: '上海金 (国内)',
+    marketType: 'gold',
+    kind: 'au9999',
+    expectedNameKeywords: ['黄金9999', 'Au99.99', 'AU9999', '上海金'],
+    unit: '元/克',
+    tag: '国内金',
+  },
+  {
+    secid: '122.XAU',
+    id: 'xau',
+    symbol: 'XAU',
+    name: '伦敦金 (国际)',
+    marketType: 'gold',
+    kind: 'fx_24h',
+    expectedNameKeywords: ['伦敦金', 'XAU', '现货黄金'],
+    unit: 'USD/oz',
+    tag: '国际金',
+  },
 ];
+
+const EM_UT_TOKEN = 'fa5fd1943c7b386f172d6893dbfba10b';
+const EM_SNAPSHOT_FIELDS = 'f43,f44,f45,f46,f57,f58,f60,f124,f169,f170';
+
+function formatBeijingFromF124(f124: unknown): {
+  valid: boolean;
+  date: string;
+  hhmm: string;
+  full: string;
+} {
+  const num = Number(f124);
+  if (!Number.isFinite(num) || num <= 0) {
+    return { valid: false, date: '', hhmm: '', full: '' };
+  }
+  const dt = new Date(num * 1000);
+  const date = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(dt);
+  const hhmm = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Shanghai',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(dt);
+  return { valid: true, date, hhmm, full: `${date} ${hhmm}` };
+}
+
+function validateEastmoneyOfficialName(
+  def: EastmoneyTargetDef,
+  officialName: string
+): { ok: boolean; reason?: string } {
+  const trimmed = officialName.trim();
+  if (!trimmed) {
+    return { ok: false, reason: `标的映射异常：${def.secid} 未返回 f58 官方名称` };
+  }
+  const upper = trimmed.toUpperCase();
+  if (def.forbiddenNameKeywords?.some((kw) => upper.includes(kw.toUpperCase()))) {
+    return {
+      ok: false,
+      reason: `标的映射异常：${def.secid} 返回「${trimmed}」（含非预期词）`,
+    };
+  }
+  const matched = def.expectedNameKeywords.some((kw) => upper.includes(kw.toUpperCase()));
+  if (!matched) {
+    return {
+      ok: false,
+      reason: `标的映射异常：预期「${def.expectedNameKeywords[0]}」，实际 f58=「${trimmed}」`,
+    };
+  }
+  return { ok: true };
+}
+
+function buildUnavailableQuote(
+  def: EastmoneyTargetDef,
+  error: string,
+  extra?: { officialName?: string; mappingMismatch?: boolean }
+): CoreIndexQuote {
+  return {
+    id: def.id,
+    symbol: def.symbol,
+    name: def.name,
+    marketType: def.marketType,
+    price: 0,
+    prevClose: 0,
+    allTimeHigh: 0,
+    changePct: 0,
+    quoteTime: '',
+    quoteDate: '',
+    statusLabel: extra?.mappingMismatch ? '映射异常' : '拉取失败',
+    isTrading: false,
+    source: 'unavailable',
+    secid: def.secid,
+    officialName: extra?.officialName,
+    mappingMismatch: extra?.mappingMismatch,
+    unit: def.unit,
+    tag: def.tag,
+    error,
+  };
+}
+
+async function fetchEastmoneyStockSnapshot(
+  def: EastmoneyTargetDef,
+  ts: number,
+  proxyBaseUrl?: string
+): Promise<{ quote: CoreIndexQuote; log: MarketDebugLog }> {
+  const ep = getEndpointUrl(
+    'em-push2',
+    `/api/qt/stock/get?ut=${EM_UT_TOKEN}&invt=2&fltt=2&fields=${EM_SNAPSHOT_FIELDS}&secid=${encodeURIComponent(def.secid)}&_=${ts}`,
+    proxyBaseUrl
+  );
+
+  try {
+    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 6500 });
+    if (!res.ok) {
+      const reason = `HTTP ${res.status}`;
+      return {
+        quote: buildUnavailableQuote(def, `东财接口请求失败（${reason}）`),
+        log: {
+          id: `em-${def.id}-${ts}`,
+          timestamp: formatShortTime(),
+          source: `东财 ${def.name} (${def.secid})`,
+          url: ep.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 220),
+          parsedSummary: `请求失败：${reason}`,
+          ok: false,
+        },
+      };
+    }
+
+    const json = JSON.parse(res.text) as {
+      rc?: number;
+      data?: {
+        f43?: number | string;
+        f44?: number | string;
+        f45?: number | string;
+        f46?: number | string;
+        f57?: string;
+        f58?: string;
+        f60?: number | string;
+        f124?: number;
+        f169?: number | string;
+        f170?: number | string;
+      } | null;
+    };
+
+    const d = json?.data;
+    if (!d) {
+      return {
+        quote: buildUnavailableQuote(def, `东财返回空数据（rc=${String(json?.rc ?? 'unknown')}）`),
+        log: {
+          id: `em-${def.id}-${ts}`,
+          timestamp: formatShortTime(),
+          source: `东财 ${def.name} (${def.secid})`,
+          url: ep.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 220),
+          parsedSummary: `data 为空 (rc=${String(json?.rc ?? 'unknown')})`,
+          ok: false,
+        },
+      };
+    }
+
+    const officialName = String(d.f58 || '').trim();
+    const nameCheck = validateEastmoneyOfficialName(def, officialName);
+    if (!nameCheck.ok) {
+      return {
+        quote: buildUnavailableQuote(def, nameCheck.reason || '标的映射异常', {
+          officialName,
+          mappingMismatch: true,
+        }),
+        log: {
+          id: `em-${def.id}-${ts}`,
+          timestamp: formatShortTime(),
+          source: `东财 ${def.name} (${def.secid})`,
+          url: ep.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 220),
+          parsedSummary: nameCheck.reason || '标的映射异常',
+          ok: false,
+        },
+      };
+    }
+
+    const price = Number(d.f43);
+    const prevClose = Number(d.f60);
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
+      const reason = `价格字段无效 (f43=${String(d.f43)}, f60=${String(d.f60)})`;
+      return {
+        quote: buildUnavailableQuote(def, reason, { officialName }),
+        log: {
+          id: `em-${def.id}-${ts}`,
+          timestamp: formatShortTime(),
+          source: `东财 ${def.name} (${def.secid})`,
+          url: ep.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 220),
+          parsedSummary: reason,
+          ok: false,
+        },
+      };
+    }
+
+    // Strict verified changePct from real float price & prevClose
+    const changePct = verifiedChangePct(price, prevClose);
+    const reportedPct = Number(d.f170);
+
+    // Strictly derive status timestamp from f124 (Beijing Time); NEVER substitute local phone time!
+    const bjt = formatBeijingFromF124(d.f124);
+    const session = bjt.valid
+      ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+      : { isTrading: false, statusLabel: '时间缺失' };
+
+    const quote: CoreIndexQuote = {
+      id: def.id,
+      symbol: def.symbol,
+      name: def.name,
+      marketType: def.marketType,
+      price,
+      prevClose,
+      allTimeHigh: 0,
+      changePct,
+      quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
+      quoteDate: bjt.date,
+      statusLabel: session.statusLabel,
+      isTrading: session.isTrading,
+      source: 'eastmoney',
+      secid: def.secid,
+      officialName,
+      unit: def.unit,
+      tag: def.tag,
+    };
+
+    const log: MarketDebugLog = {
+      id: `em-${def.id}-${ts}`,
+      timestamp: bjt.valid ? bjt.full : 'f124缺失',
+      source: `东财 ${def.name} (${def.secid})`,
+      url: ep.url,
+      status: res.status,
+      rawPreview: res.text.slice(0, 240),
+      parsedSummary: `f58=${officialName} | f43=${price} | f60=${prevClose} | f170=${Number.isFinite(reportedPct) ? `${reportedPct}%` : `${(changePct * 100).toFixed(2)}%`} | f124=${bjt.valid ? bjt.full : '缺失'}`,
+      ok: true,
+    };
+    return { quote, log };
+  } catch (err) {
+    const reason = describeError(err);
+    return {
+      quote: buildUnavailableQuote(def, `东财请求异常：${reason}`),
+      log: {
+        id: `em-${def.id}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财 ${def.name} (${def.secid})`,
+        url: ep.url,
+        status: 'ERR',
+        rawPreview: reason,
+        parsedSummary: `请求异常：${reason}`,
+        ok: false,
+      },
+    };
+  }
+}
+
+async function fetchEastmoneyKlineHigh(
+  def: EastmoneyTargetDef,
+  ts: number
+): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
+  const ep = getEndpointUrl(
+    'em-push2his',
+    `/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55&klt=101&fqt=1&end=20500101&lmt=500&_=${ts}`
+  );
+  try {
+    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 7000 });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = JSON.parse(res.text) as {
+      data?: { name?: string; klines?: string[] } | null;
+    };
+    const klines = json?.data?.klines || [];
+    let bestHigh = 0;
+    let bestDate = '';
+    for (const line of klines) {
+      // f51=date, f52=open, f53=close, f54=high, f55=low
+      const cols = line.split(',');
+      if (cols.length < 5) continue;
+      const h = parseFloat(cols[3]);
+      if (Number.isFinite(h) && h > bestHigh) {
+        bestHigh = h;
+        bestDate = cols[0];
+      }
+    }
+    const ok = bestHigh > 0;
+    return {
+      id: def.id,
+      info: ok
+        ? { high: bestHigh, highDate: bestDate, highSource: `东财K线(${def.secid}·500日)` }
+        : null,
+      log: {
+        id: `em-kline-${def.id}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财K线 ${def.name} (${def.secid})`,
+        url: ep.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 200),
+        parsedSummary: ok
+          ? `近${klines.length}日最高 ${bestHigh} (${bestDate}) [name=${json?.data?.name || ''}]`
+          : '未解析到有效K线高点',
+        ok,
+      },
+    };
+  } catch (err) {
+    const reason = describeError(err);
+    return {
+      id: def.id,
+      info: null,
+      log: {
+        id: `em-kline-${def.id}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财K线 ${def.name} (${def.secid})`,
+        url: ep.url,
+        status: 'ERR',
+        rawPreview: reason,
+        parsedSummary: `东财K线前高拉取失败：${reason}`,
+        ok: false,
+      },
+    };
+  }
+}
+
+async function runBatched<T, R>(
+  items: T[],
+  batchSize: number,
+  gapMs: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    const chunkRes = await Promise.all(chunk.map(worker));
+    results.push(...chunkRes);
+    if (i + batchSize < items.length && gapMs > 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, gapMs));
+    }
+  }
+  return results;
+}
 
 export class MarketFetchError extends Error {
   debugLogs: MarketDebugLog[];
@@ -683,9 +762,12 @@ export class MarketFetchError extends Error {
 }
 
 /**
- * Fetch real live market quotes + REAL historical K-line highs with STRICT zero-mock fallback!
- * Automatically uses CapacitorHttp (native Android HTTPS, zero CORS) on APK builds,
- * and Vite proxy / direct CORS HTTPS on Web builds.
+ * Strictly unified Eastmoney-only market snapshot fetcher:
+ * - Zero fallback to Tencent / Sina / hardcoded mock data!
+ * - `fltt=2` real float values + `f58` official name validation
+ * - `f124` Beijing timestamp (never overwritten by phone clock on failure/missing)
+ * - Batched concurrency (3 at a time, 80ms gap) to reduce Eastmoney rate limiting
+ * - 500-day historical highs via `push2his.eastmoney.com` using the exact same `secid` (e.g. `100.NDX100`)
  */
 export async function fetchLatestMarketSnapshot(
   current: MarketSnapshot,
@@ -693,208 +775,45 @@ export async function fetchLatestMarketSnapshot(
 ): Promise<MarketSnapshot> {
   const ts = Date.now();
   const debugLogs: MarketDebugLog[] = [];
-  const quoteMap = new Map<CoreIndexId, CoreIndexQuote>();
-  const failureReasons: string[] = [];
 
-  // --- 1. PRIMARY: Eastmoney push2.eastmoney.com (fltt=2 returns true floats) ---
-  const secids = EM_TARGET_DEFS.map((d) => d.secid).join(',');
-  const emEp = getEndpointUrl(
-    'em-push2',
-    `/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f13,f14,f2,f3,f4,f18,f124,f152&secids=${secids}&_t=${ts}`,
-    config?.proxyBaseUrl
+  // 1. Fetch each target snapshot via Eastmoney stock/get with f58 validation & gentle throttling
+  const snapResults = await runBatched(EM_TARGET_DEFS, 3, 80, (def) =>
+    fetchEastmoneyStockSnapshot(def, ts, config?.proxyBaseUrl)
   );
 
-  try {
-    const res = await httpGetText(emEp.url, { headers: emEp.headers, timeoutMs: 4500 });
-    let parsedCount = 0;
-    if (res.ok) {
-      const json = JSON.parse(res.text) as {
-        data?: { diff?: Array<{ f12?: string; f13?: number; f14?: string; f2?: number; f3?: number; f18?: number; f124?: number }> };
-      };
-      const rows = json?.data?.diff || [];
-      for (const row of rows) {
-        const def = EM_TARGET_DEFS.find((d) => d.secid === `${row.f13}.${row.f12}` || d.symbol === row.f12);
-        if (!def) continue;
-        const parsed = parseEastmoneyIndexRow(row, def);
-        if (parsed) {
-          quoteMap.set(parsed.id, parsed);
-          parsedCount += 1;
-        }
-      }
-    } else {
-      failureReasons.push(`东财主源 HTTP ${res.status}`);
-    }
-    const entry: MarketDebugLog = {
-      id: `em-${ts}`,
-      timestamp: formatShortTime(),
-      source: `Eastmoney push2 (主源·${transportTag()})`,
-      url: emEp.url,
-      status: res.status,
-      rawPreview: res.text.slice(0, 260),
-      parsedSummary: `成功解析 ${parsedCount}/${EM_TARGET_DEFS.length} 个标的`,
-      ok: res.ok && parsedCount > 0,
-    };
-    debugLogs.push(entry);
-    logDebug(entry);
-  } catch (err) {
-    const reason = describeError(err);
-    failureReasons.push(`东财主源 ${reason}`);
-    const entry: MarketDebugLog = {
-      id: `em-${ts}`,
-      timestamp: formatShortTime(),
-      source: `Eastmoney push2 (主源·${transportTag()})`,
-      url: emEp.url,
-      status: 'ERR',
-      rawPreview: reason,
-      parsedSummary: '主源请求失败，自动切换腾讯+新浪备用源',
-      ok: false,
-    };
-    debugLogs.push(entry);
-    logDebug(entry);
-  }
+  const orderedIndices: CoreIndexQuote[] = [];
+  const quoteMap = new Map<CoreIndexId, CoreIndexQuote>();
+  const succeededDefs: EastmoneyTargetDef[] = [];
+  let mismatchCount = 0;
 
-  // --- 2. BACKUP A: Tencent Finance qt.gtimg.cn (HTTPS, CORS: *, GBK encoded) ---
-  const needQt = EM_TARGET_DEFS.some((d) => !quoteMap.has(d.id) && d.id !== 'usdcnh' && d.id !== 'au9999');
-  if (needQt) {
-    const qtUrl = `https://qt.gtimg.cn/q=sh000001,sh000300,sz399006,sh000688,hkHSI,hkHSTECH,usNDX,usINX,hf_XAU&_t=${ts}`;
-    try {
-      const res = await httpGetText(qtUrl, { encoding: 'gbk', timeoutMs: 6500 });
-      let qtParsed = 0;
-      if (res.ok) {
-        for (const line of res.text.split('\n')) {
-          const trimmed = line.trim();
-          if (!trimmed.includes('="')) continue;
-          const eqIdx = trimmed.indexOf('="');
-          const key = trimmed.slice(0, eqIdx).trim();
-          const body = trimmed.slice(eqIdx + 2).replace(/";?$/, '');
-          let q: CoreIndexQuote | null = null;
-
-          if (key === 'v_sh000001') q = parseTencentAShareIndex(body.split('~'), 'sse', '000001', '上证指数');
-          else if (key === 'v_sh000300') q = parseTencentAShareIndex(body.split('~'), 'csi300', '000300', '沪深300');
-          else if (key === 'v_sz399006') q = parseTencentAShareIndex(body.split('~'), 'chinext', '399006', '创业板指');
-          else if (key === 'v_sh000688') q = parseTencentAShareIndex(body.split('~'), 'star50', '000688', '科创50');
-          else if (key === 'v_hkHSI') q = parseTencentHkIndex(body.split('~'), 'hsi', 'HSI', '恒生指数');
-          else if (key === 'v_hkHSTECH') q = parseTencentHkIndex(body.split('~'), 'hstech', 'HSTECH', '恒生科技');
-          else if (key === 'v_usNDX') q = parseTencentUsIndex(body.split('~'), 'ndx', 'NDX', '纳斯达克100', 'NDX');
-          else if (key === 'v_usINX') q = parseTencentUsIndex(body.split('~'), 'spx', 'SPX', '标普500', '指数');
-          else if (key === 'v_hf_XAU') q = parseTencentInternationalGold(body.split(','));
-
-          if (q && !quoteMap.has(q.id)) {
-            quoteMap.set(q.id, q);
-            qtParsed += 1;
-          }
-        }
-      } else {
-        failureReasons.push(`腾讯备源 HTTP ${res.status}`);
-      }
-
-      const entry: MarketDebugLog = {
-        id: `qt-${ts}`,
-        timestamp: formatShortTime(),
-        source: `Tencent qt.gtimg.cn (备源·GBK·${transportTag()})`,
-        url: qtUrl,
-        status: res.status,
-        rawPreview: res.text.slice(0, 260),
-        parsedSummary: `成功解析 ${qtParsed} 个指数/国际金标的`,
-        ok: res.ok && qtParsed > 0,
-      };
-      debugLogs.push(entry);
-      logDebug(entry);
-    } catch (err) {
-      const reason = describeError(err);
-      failureReasons.push(`腾讯备源 ${reason}`);
-      const entry: MarketDebugLog = {
-        id: `qt-${ts}`,
-        timestamp: formatShortTime(),
-        source: `Tencent qt.gtimg.cn (备源·GBK·${transportTag()})`,
-        url: qtUrl,
-        status: 'ERR',
-        rawPreview: reason,
-        parsedSummary: '腾讯行情请求失败',
-        ok: false,
-      };
-      debugLogs.push(entry);
-      logDebug(entry);
+  for (let i = 0; i < snapResults.length; i++) {
+    const { quote, log } = snapResults[i];
+    const def = EM_TARGET_DEFS[i];
+    debugLogs.push(log);
+    logDebug(log);
+    orderedIndices.push(quote);
+    quoteMap.set(quote.id, quote);
+    if (quote.mappingMismatch) mismatchCount += 1;
+    if (quote.source === 'eastmoney' && !quote.error) {
+      succeededDefs.push(def);
     }
   }
 
-  // --- 3. BACKUP B: Sina Finance (HTTPS native via CapacitorHttp / Vite proxy on Web) ---
-  if (!quoteMap.has('usdcnh') || !quoteMap.has('au9999')) {
-    const sinaEp = getEndpointUrl('sina', `/rn=${ts}&list=fx_susdcnh,gds_AU9999`);
-    try {
-      const res = await httpGetText(sinaEp.url, { headers: sinaEp.headers, encoding: 'gbk', timeoutMs: 6500 });
-      let sinaParsed = 0;
-      if (res.ok) {
-        for (const line of res.text.split('\n')) {
-          const trimmed = line.trim();
-          if (!trimmed.includes('="')) continue;
-          const eqIdx = trimmed.indexOf('="');
-          const key = trimmed.slice(0, eqIdx).trim();
-          const body = trimmed.slice(eqIdx + 2).replace(/";?$/, '');
-          if (!body) continue;
-
-          let q: CoreIndexQuote | null = null;
-          if (key.includes('fx_susdcnh')) q = parseSinaOffshoreFx(body.split(','));
-          else if (key.includes('gds_AU9999')) q = parseSinaShanghaiGold(body.split(','));
-
-          if (q && !quoteMap.has(q.id)) {
-            quoteMap.set(q.id, q);
-            sinaParsed += 1;
-          }
-        }
-      } else {
-        failureReasons.push(`新浪备源 HTTP ${res.status}`);
-      }
-
-      const entry: MarketDebugLog = {
-        id: `sina-${ts}`,
-        timestamp: formatShortTime(),
-        source: `Sina FX & Au99.99 (备源·${transportTag()})`,
-        url: sinaEp.url,
-        status: res.status,
-        rawPreview: res.text.slice(0, 260),
-        parsedSummary: `成功解析 ${sinaParsed} 个汇率/国内金标的`,
-        ok: res.ok && sinaParsed > 0,
-      };
-      debugLogs.push(entry);
-      logDebug(entry);
-    } catch (err) {
-      const reason = describeError(err);
-      failureReasons.push(`新浪备源 ${reason}`);
-      const entry: MarketDebugLog = {
-        id: `sina-${ts}`,
-        timestamp: formatShortTime(),
-        source: `Sina FX & Au99.99 (备源·${transportTag()})`,
-        url: sinaEp.url,
-        status: 'ERR',
-        rawPreview: reason,
-        parsedSummary: '新浪汇率/国内金请求失败',
-        ok: false,
-      };
-      debugLogs.push(entry);
-      logDebug(entry);
-    }
-  }
-
-  // Strictly NO silent mock fallback! Throw detailed failure message WITH debugLogs.
-  if (quoteMap.size === 0) {
+  // 2. If zero Eastmoney quotes succeeded, return explicit error state (still preserving per-card error info)
+  if (succeededDefs.length === 0) {
+    const sampleErr = orderedIndices.find((q) => q.error)?.error || '未知网络错误';
     throw new MarketFetchError(
-      `所有行情源均拉取失败（${transportTag()}）：${failureReasons.join('；') || '未知网络错误'}`,
+      `东方财富行情全部拉取失败（${transportTag()}）：${sampleErr}`,
       debugLogs
     );
   }
 
-  // --- 4. DYNAMIC HISTORICAL HIGH (500-day K-line high, zero hardcoded 22191.1!) ---
-  const klineTasks: Array<Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }>> = [];
-  for (const [id, klineSym] of Object.entries(TENCENT_KLINE_MAP) as Array<[CoreIndexId, string]>) {
-    if (quoteMap.has(id)) {
-      klineTasks.push(fetchTencentKlineHigh(id, klineSym, ts));
-    }
-  }
-  if (quoteMap.has('au9999')) klineTasks.push(fetchSinaGoldKlineHigh('au9999', ts));
-  if (quoteMap.has('xau')) klineTasks.push(fetchSinaGoldKlineHigh('xau', ts));
+  // 3. Dynamic 500-day K-line high via Eastmoney push2his ONLY for succeeded targets
+  const klineDefs = succeededDefs.filter((d) =>
+    ['ndx', 'spx', 'sse', 'csi300', 'chinext', 'star50', 'hsi', 'hstech', 'au9999', 'xau'].includes(d.id)
+  );
+  const klineResults = await runBatched(klineDefs, 3, 80, (def) => fetchEastmoneyKlineHigh(def, ts));
 
-  const klineResults = await Promise.all(klineTasks);
   for (const kr of klineResults) {
     debugLogs.push(kr.log);
     logDebug(kr.log);
@@ -906,35 +825,30 @@ export async function fetchLatestMarketSnapshot(
     }
   }
 
-  const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS
-    .map((def) => quoteMap.get(def.id))
-    .filter((item): item is CoreIndexQuote => Boolean(item));
-
   const ndx = quoteMap.get('ndx');
   const fx = quoteMap.get('usdcnh');
-  const sources = new Set(orderedIndices.map((i) => i.source));
-  const dataSource: MarketSnapshot['dataSource'] =
-    sources.size === 1 && sources.has('eastmoney')
-      ? 'eastmoney'
-      : orderedIndices.length === EM_TARGET_DEFS.length
-        ? 'tencent+sina'
-        : 'partial';
+  const failedCount = EM_TARGET_DEFS.length - succeededDefs.length;
+  const latestQuoteTime =
+    orderedIndices.find((q) => q.source === 'eastmoney' && q.quoteTime)?.quoteTime ||
+    current.lastUpdated;
 
-  const missingCount = EM_TARGET_DEFS.length - orderedIndices.length;
+  const dataSource: MarketSnapshot['dataSource'] =
+    succeededDefs.length === EM_TARGET_DEFS.length ? 'eastmoney' : 'partial';
 
   return {
-    ndxPrice: ndx ? ndx.price : 0,
-    ndxAllTimeHigh: ndx ? ndx.allTimeHigh : 0,
-    ndxChangePct: ndx ? ndx.changePct : 0,
+    ndxPrice: ndx && ndx.source === 'eastmoney' ? ndx.price : 0,
+    ndxAllTimeHigh: ndx && ndx.source === 'eastmoney' ? ndx.allTimeHigh : 0,
+    ndxChangePct: ndx && ndx.source === 'eastmoney' ? ndx.changePct : 0,
     ndxFuturesChangePct: current.ndxFuturesChangePct,
-    usdCnhPrice: fx ? fx.price : 0,
-    usdCnhChangePct: fx ? fx.changePct : 0,
+    usdCnhPrice: fx && fx.source === 'eastmoney' ? fx.price : 0,
+    usdCnhChangePct: fx && fx.source === 'eastmoney' ? fx.changePct : 0,
     indices: orderedIndices,
-    lastUpdated: formatShortTime(),
+    // Strictly preserve API quote timestamp; do NOT overwrite with phone clock on partial failure
+    lastUpdated: failedCount === 0 ? latestQuoteTime : current.lastUpdated || latestQuoteTime,
     dataSource,
     errorMessage:
-      missingCount > 0
-        ? `有 ${missingCount} 个标的拉取失败${failureReasons.length ? `（${failureReasons.slice(0, 2).join('；')}）` : ''}，点击重试`
+      failedCount > 0
+        ? `东财有 ${failedCount} 个标的异常${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，已在对应卡片标注，点击重试`
         : undefined,
     debugLogs,
   };
@@ -1174,10 +1088,8 @@ const RANGE_DAYS: Record<KlineRange, number> = {
 };
 
 /**
- * Fetch real historical daily OHLC K-line series for any market quote card.
- * - Indices (NDX, SPX, SSE, CSI300, ChiNext, STAR50, HSI, HSTECH): Tencent pure JSON fqkline (`CORS: *`)
- * - Gold (Au99.99 / AU0, XAU): Sina daily futures JSONP (direct HTTPS via CapacitorHttp on Android, proxy on Web)
- * - FX (USD/CNH): Sina NewForexService daily K-line JSONP (direct HTTPS via CapacitorHttp on Android, proxy on Web)
+ * Unified Eastmoney historical daily OHLC K-line series (`push2his.eastmoney.com`).
+ * Uses the exact same `secid` from `EM_TARGET_DEFS` (e.g. `100.NDX100` for Nasdaq-100).
  * Strictly NO silent mock fallback — throws descriptive Error on failure.
  */
 export async function fetchIndexKlineSeries(
@@ -1186,144 +1098,58 @@ export async function fetchIndexKlineSeries(
 ): Promise<IndexKlineSeries> {
   const ts = Date.now();
   const limit = RANGE_DAYS[range];
-
-  // 1. Tencent K-line for US / A-share / HK indices
-  const tencentSym = TENCENT_KLINE_MAP[indexId];
-  if (tencentSym) {
-    const reqCount = Math.min(limit, 640);
-    const endpoint = tencentSym.startsWith('us.') ? 'usfqkline' : 'fqkline';
-    const ep = getEndpointUrl(
-      'qq-kline',
-      `/appstock/app/${endpoint}/get?param=${encodeURIComponent(tencentSym)},day,,,${reqCount},qfq&r=${ts}`
-    );
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 7000 });
-    if (!res.ok) {
-      throw new Error(`历史走势拉取失败（腾讯K线 HTTP ${res.status}）`);
-    }
-    let json: { data?: Record<string, { qfqday?: string[][]; day?: string[][] }> };
-    try {
-      json = JSON.parse(res.text);
-    } catch (err) {
-      throw new Error(`腾讯K线解析异常：${describeError(err)}`);
-    }
-    const node = json?.data?.[tencentSym];
-    const rows = node?.qfqday || node?.day || [];
-    const points: IndexKlinePoint[] = [];
-    for (const r of rows) {
-      if (r.length < 5) continue;
-      const open = parseFloat(r[1]);
-      const close = parseFloat(r[2]);
-      const high = parseFloat(r[3]);
-      const low = parseFloat(r[4]);
-      if (!Number.isFinite(close) || close <= 0) continue;
-      points.push({
-        date: String(r[0]),
-        open: Number.isFinite(open) ? open : close,
-        close,
-        high: Number.isFinite(high) ? high : close,
-        low: Number.isFinite(low) ? low : close,
-      });
-    }
-    if (points.length === 0) {
-      throw new Error(`未获取到 ${tencentSym} 有效历史 K 线数据`);
-    }
-    return {
-      id: indexId,
-      range,
-      points,
-      sourceLabel: `腾讯K线 (${tencentSym})`,
-    };
+  const def = EM_TARGET_DEFS.find((d) => d.id === indexId);
+  if (!def) {
+    throw new Error(`未配置标的 ${indexId} 的东方财富 secid`);
   }
 
-  // 2. Sina Gold K-line (Au99.99 -> AU0, XAU -> XAU)
-  if (indexId === 'au9999' || indexId === 'xau' || indexId === 'gold') {
-    const isDomestic = indexId !== 'xau';
-    const path = isDomestic
-      ? '/futures/api/jsonp.php/var%20x=/InnerFuturesNewService.getDailyKLine?symbol=AU0'
-      : '/futures/api/jsonp.php/var%20x=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU';
-    const ep = getEndpointUrl('sina-kline', path);
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
-    if (!res.ok) {
-      throw new Error(`黄金走势拉取失败（新浪K线 HTTP ${res.status}）`);
-    }
-    const match = res.text.match(/var\s+x=\((\[[\s\S]*\])\);?/);
-    if (!match) {
-      throw new Error('新浪黄金 K 线 JSONP 格式解析异常');
-    }
-    const arr = JSON.parse(match[1]) as Array<Record<string, string>>;
-    const sliced = range === 'all' ? arr.slice(-limit) : arr.slice(-limit);
-    const points: IndexKlinePoint[] = [];
-    for (const row of sliced) {
-      const date = String(row.date || row.d || '').trim();
-      const open = parseFloat(row.open || row.o || '');
-      const close = parseFloat(row.close || row.c || '');
-      const high = parseFloat(row.high || row.h || '');
-      const low = parseFloat(row.low || row.l || '');
-      if (!date || !Number.isFinite(close) || close <= 0) continue;
-      points.push({
-        date,
-        open: Number.isFinite(open) ? open : close,
-        close,
-        high: Number.isFinite(high) ? high : close,
-        low: Number.isFinite(low) ? low : close,
-      });
-    }
-    if (points.length === 0) {
-      throw new Error('未获取到有效黄金历史 K 线数据');
-    }
-    return {
-      id: indexId,
-      range,
-      points,
-      sourceLabel: isDomestic ? '新浪沪金K线 (AU0)' : '新浪伦敦金K线 (XAU)',
-    };
+  const ep = getEndpointUrl(
+    'em-push2his',
+    `/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55&klt=101&fqt=1&end=20500101&lmt=${limit}&_=${ts}`
+  );
+  const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
+  if (!res.ok) {
+    throw new Error(`历史走势拉取失败（东财K线 ${def.secid} HTTP ${res.status}）`);
   }
 
-  // 3. Sina Offshore FX K-line (USD/CNH)
-  if (indexId === 'usdcnh') {
-    const ep = getEndpointUrl(
-      'sina-fx-kline',
-      '/forex/api/jsonp.php/var%20x=/NewForexService.getDayKLine?symbol=fx_susdcnh'
-    );
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
-    if (!res.ok) {
-      throw new Error(`汇率走势拉取失败（新浪FX HTTP ${res.status}）`);
-    }
-    const match = res.text.match(/var\s+x=\("([^"]+)"\);?/);
-    if (!match) {
-      throw new Error('新浪外汇 K 线格式解析异常');
-    }
-    const rawRows = match[1].split('|');
-    const sliced = range === 'all' ? rawRows.slice(-limit) : rawRows.slice(-limit);
-    const points: IndexKlinePoint[] = [];
-    for (const raw of sliced) {
-      const cols = raw.split(',');
-      if (cols.length < 5) continue;
-      const date = cols[0].trim();
-      const open = parseFloat(cols[1]);
-      const low = parseFloat(cols[2]);
-      const high = parseFloat(cols[3]);
-      const close = parseFloat(cols[4]);
-      if (!date || !Number.isFinite(close) || close <= 0) continue;
-      points.push({
-        date,
-        open: Number.isFinite(open) ? open : close,
-        close,
-        high: Number.isFinite(high) ? high : close,
-        low: Number.isFinite(low) ? low : close,
-      });
-    }
-    if (points.length === 0) {
-      throw new Error('未获取到有效 USD/CNH 历史走势');
-    }
-    return {
-      id: indexId,
-      range,
-      points,
-      sourceLabel: '新浪外汇K线 (USD/CNH)',
-    };
+  let json: { data?: { name?: string; klines?: string[] } | null };
+  try {
+    json = JSON.parse(res.text);
+  } catch (err) {
+    throw new Error(`东财K线解析异常：${describeError(err)}`);
   }
 
-  throw new Error(`暂不支持 ${indexId} 的历史 K 线数据源`);
+  const rows = json?.data?.klines || [];
+  const points: IndexKlinePoint[] = [];
+  for (const line of rows) {
+    // f51=date, f52=open, f53=close, f54=high, f55=low
+    const cols = line.split(',');
+    if (cols.length < 5) continue;
+    const date = cols[0].trim();
+    const open = parseFloat(cols[1]);
+    const close = parseFloat(cols[2]);
+    const high = parseFloat(cols[3]);
+    const low = parseFloat(cols[4]);
+    if (!date || !Number.isFinite(close) || close <= 0) continue;
+    points.push({
+      date,
+      open: Number.isFinite(open) ? open : close,
+      close,
+      high: Number.isFinite(high) ? high : close,
+      low: Number.isFinite(low) ? low : close,
+    });
+  }
+
+  if (points.length === 0) {
+    throw new Error(`未获取到 ${def.secid} 有效历史 K 线数据`);
+  }
+
+  return {
+    id: indexId,
+    range,
+    points,
+    sourceLabel: `东财K线 (${def.secid}${json?.data?.name ? ` · ${json.data.name}` : ''})`,
+  };
 }
+
 

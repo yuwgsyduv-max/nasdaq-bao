@@ -12,6 +12,12 @@ const proxyConfig = {
     rewrite: (path: string) => path.replace(/^\/api\/em-push2/, ''),
     headers: { ...sharedHeaders, Referer: 'https://quote.eastmoney.com/' },
   },
+  '/api/em-push2his': {
+    target: 'https://push2his.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-push2his/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://quote.eastmoney.com/' },
+  },
   '/api/em-fund': {
     target: 'https://api.fund.eastmoney.com',
     changeOrigin: true,

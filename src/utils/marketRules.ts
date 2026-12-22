@@ -29,6 +29,19 @@ export const MARKET_META: Record<MarketType, MarketMeta> = {
     usesFx: true,
     defaultFeeRate: 0.0012,
   },
+  qdii_global: {
+    type: 'qdii_global',
+    label: '海外/全球QDII',
+    shortLabel: '全球',
+    color: '#7C5CFF',
+    softBg: '#F0ECFF',
+    inkColor: '#4A2FC7',
+    confirmRuleText: 'T+1日净值确认',
+    confirmLagDays: 1,
+    defaultBenchmarkId: 'ndx',
+    usesFx: true,
+    defaultFeeRate: 0.0012,
+  },
   a_share: {
     type: 'a_share',
     label: 'A股',
@@ -83,7 +96,7 @@ export const MARKET_META: Record<MarketType, MarketMeta> = {
   },
 };
 
-export const MARKET_ORDER: MarketType[] = ['qdii_us', 'a_share', 'hk', 'gold', 'bond'];
+export const MARKET_ORDER: MarketType[] = ['qdii_us', 'qdii_global', 'a_share', 'hk', 'gold', 'bond'];
 
 export const MARKET_TAB_FILTERS: Array<{ id: MarketTabFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -95,21 +108,27 @@ export const MARKET_TAB_FILTERS: Array<{ id: MarketTabFilter; label: string }> =
 
 export function matchesMarketTabFilter(marketType: MarketType, filter: MarketTabFilter): boolean {
   if (filter === 'all') return true;
+  if (filter === 'qdii_us') return marketType === 'qdii_us' || marketType === 'qdii_global';
   if (filter === 'gold_bond') return marketType === 'gold' || marketType === 'bond';
   return marketType === filter;
 }
 
 /**
  * Infer marketType from a fund name or category string.
+ * Non-US overseas funds (日经, 印度, 越南, 德国, 法国, 欧洲, 全球, 亚太) map to `qdii_global`.
  */
 export function inferMarketType(fundName: string, code = ''): MarketType {
   const n = fundName.toLowerCase();
   if (/黄金|金etf|au99|白银|商品/.test(n)) return 'gold';
   if (/债|纯债|短债|利率|国债|信用|政金|同业存单|货币/.test(n)) return 'bond';
   if (/恒生|港股|h股|香港|科技etf.*港|中概/.test(n)) return 'hk';
-  if (/纳斯达克|纳指|标普|美股|道琼斯|qdii|全球|美国|亚太|日经|印度|德国|法国/.test(n)) return 'qdii_us';
+  // Strictly check non-US global/overseas keywords BEFORE generic QDII
+  if (/日经|日本|东证|印度|越南|德国|法国|欧洲|全球|亚太|东南亚|巴西|新兴市场|海外/.test(n)) {
+    return 'qdii_global';
+  }
+  if (/纳斯达克|纳指|标普|美股|道琼斯|美国|费城半导体|qdii/.test(n)) return 'qdii_us';
   // Common well-known codes fallback
-  if (['270042', '006479', '040046', '161130', '050025', '000834', '513100', '159941', '017436', '017437', '050025', '161125', '513500'].includes(code)) {
+  if (['270042', '006479', '040046', '161130', '050025', '000834', '513100', '159941', '017436', '017437', '161125', '513500'].includes(code)) {
     return 'qdii_us';
   }
   if (['002610', '002611', '000216', '000217', '518880'].includes(code)) return 'gold';
@@ -120,7 +139,7 @@ export function inferMarketType(fundName: string, code = ''): MarketType {
 
 export function inferBenchmarkId(fundName: string, marketType: MarketType): CoreIndexQuote['id'] {
   const n = fundName.toLowerCase();
-  if (marketType === 'qdii_us') {
+  if (marketType === 'qdii_us' || marketType === 'qdii_global') {
     if (/标普|s&p|500/.test(n)) return 'spx';
     return 'ndx';
   }
