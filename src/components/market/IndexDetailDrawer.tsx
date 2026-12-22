@@ -192,19 +192,31 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
             <div>
               <div className="text-[10px] text-[#8A8A86]">今开</div>
               <div className="text-xs font-bold text-[#111111] mt-0.5">
-                {loading && !latestBar ? '...' : fmtNum(latestBar?.open, decimals)}
+                {quote.open && quote.open > 0
+                  ? fmtNum(quote.open, decimals)
+                  : loading && !latestBar
+                    ? '...'
+                    : fmtNum(latestBar?.open, decimals)}
               </div>
             </div>
             <div>
               <div className="text-[10px] text-[#8A8A86]">最高</div>
               <div className="text-xs font-bold text-[#111111] mt-0.5">
-                {loading && !latestBar ? '...' : fmtNum(latestBar?.high, decimals)}
+                {quote.high && quote.high > 0
+                  ? fmtNum(quote.high, decimals)
+                  : loading && !latestBar
+                    ? '...'
+                    : fmtNum(latestBar?.high, decimals)}
               </div>
             </div>
             <div>
               <div className="text-[10px] text-[#8A8A86]">最低</div>
               <div className="text-xs font-bold text-[#111111] mt-0.5">
-                {loading && !latestBar ? '...' : fmtNum(latestBar?.low, decimals)}
+                {quote.low && quote.low > 0
+                  ? fmtNum(quote.low, decimals)
+                  : loading && !latestBar
+                    ? '...'
+                    : fmtNum(latestBar?.low, decimals)}
               </div>
             </div>
           </div>

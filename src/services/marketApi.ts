@@ -438,7 +438,7 @@ export const EM_TARGET_DEFS: EastmoneyTargetDef[] = [
 ];
 
 const EM_UT_TOKEN = 'fa5fd1943c7b386f172d6893dbfba10b';
-const EM_BATCH_FIELDS = 'f12,f13,f14,f2,f18,f3,f124';
+const EM_BATCH_FIELDS = 'f12,f13,f14,f2,f15,f16,f17,f18,f3,f124';
 const EM_SNAPSHOT_FIELDS = 'f43,f44,f45,f46,f57,f58,f60,f86,f124,f169,f170';
 
 function formatBeijingFromF124(f124: unknown): {
@@ -554,12 +554,21 @@ async function httpGetTextWithRetry(
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
+function parsePositiveFloat(val: unknown): number | undefined {
+  if (val === undefined || val === null || val === '-' || val === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
 export interface BatchRowRaw {
   f12?: string;
   f13?: number | string;
   f14?: string;
   f2?: number | string;
-  f18?: number | string;
+  f15?: number | string; // 最高
+  f16?: number | string; // 最低
+  f17?: number | string; // 今开
+  f18?: number | string; // 昨收
   f3?: number | string;
   f124?: number | string;
 }
@@ -631,6 +640,9 @@ export function parseEastmoneyBatchSnapshot(
       marketType: def.marketType,
       price,
       prevClose,
+      open: parsePositiveFloat(row.f17),
+      high: parsePositiveFloat(row.f15),
+      low: parsePositiveFloat(row.f16),
       allTimeHigh: 0,
       changePct,
       quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
@@ -778,6 +790,9 @@ async function fetchEastmoneyStockSnapshot(
       marketType: def.marketType,
       price,
       prevClose,
+      open: parsePositiveFloat(d.f46),
+      high: parsePositiveFloat(d.f44),
+      low: parsePositiveFloat(d.f45),
       allTimeHigh: 0,
       changePct,
       quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
@@ -821,47 +836,176 @@ async function fetchEastmoneyStockSnapshot(
   }
 }
 
+export interface EastmoneyKlineJsonpResult {
+  name: string;
+  points: IndexKlinePoint[];
+  url: string;
+  elapsedMs: number;
+  attempts: number;
+  rawPreview: string;
+}
+
+export function parseEastmoneyKlinePayload(
+  payload: unknown,
+  secid: string
+): { name: string; points: IndexKlinePoint[] } {
+  const data = (payload as { data?: { name?: string; klines?: string[] } | null } | null)?.data;
+  const rows = data?.klines || [];
+  const points: IndexKlinePoint[] = [];
+
+  for (const line of rows) {
+    // f51=date, f52=open, f53=close, f54=high, f55=low, ...
+    const cols = String(line).split(',');
+    if (cols.length < 5) continue;
+    const date = cols[0].trim();
+    const open = parseFloat(cols[1]);
+    const close = parseFloat(cols[2]);
+    const high = parseFloat(cols[3]);
+    const low = parseFloat(cols[4]);
+    if (!date || !Number.isFinite(close) || close <= 0) continue;
+    points.push({
+      date,
+      open: Number.isFinite(open) ? open : close,
+      close,
+      high: Number.isFinite(high) ? high : close,
+      low: Number.isFinite(low) ? low : close,
+    });
+  }
+
+  if (points.length === 0) {
+    throw new Error(`未获取到 ${secid} 有效历史 K 线数据`);
+  }
+
+  return { name: String(data?.name || ''), points };
+}
+
+function loadEastmoneyKlineJsonpOnce(
+  secid: string,
+  limit: number,
+  timeoutMs = 10_000
+): Promise<{ payload: unknown; url: string; elapsedMs: number }> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const ts = start;
+    const rand = Math.random().toString(36).slice(2, 8);
+    const cbName = `__em_kline_cb_${ts}_${rand}`;
+    const url =
+      `https://push2his.eastmoney.com/api/qt/stock/kline/get` +
+      `?secid=${encodeURIComponent(secid)}` +
+      `&ut=${EM_UT_TOKEN}` +
+      `&fields1=f1,f2,f3,f4,f5,f6` +
+      `&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61` +
+      `&klt=101&fqt=1&end=20500101&lmt=${limit}` +
+      `&cb=${encodeURIComponent(cbName)}` +
+      `&_=${ts}`;
+
+    const win = window as unknown as Record<string, unknown>;
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      if (script.parentNode) {
+        script.parentNode.removeChild(script);
+      }
+      try {
+        delete win[cbName];
+      } catch {
+        win[cbName] = undefined;
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`JSONP 请求超时 (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+
+    win[cbName] = (data: unknown) => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = Date.now() - start;
+      cleanup();
+      resolve({ payload: data, url, elapsedMs });
+    };
+
+    script.src = url;
+    script.async = true;
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('JSONP 脚本加载失败（网络异常或被拦截）'));
+    };
+
+    document.head.appendChild(script);
+  });
+}
+
+/**
+ * Unified WebView JSONP K-line loader (uses Chromium network stack, NOT com.android.okhttp!).
+ * - 10s timeout + guaranteed <script> & global callback cleanup
+ * - Auto-retries 1 time with a brand-new callback name on error/timeout
+ * - Strictly NO fallback to CapacitorHttp / native OkHttp!
+ */
+export async function fetchEastmoneyKlineByJsonp(
+  secid: string,
+  limit = 500
+): Promise<EastmoneyKlineJsonpResult> {
+  let lastErr: unknown;
+  let totalElapsed = 0;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const { payload, url, elapsedMs } = await loadEastmoneyKlineJsonpOnce(secid, limit, 10_000);
+      totalElapsed += elapsedMs;
+      const { name, points } = parseEastmoneyKlinePayload(payload, secid);
+      return {
+        name,
+        points,
+        url,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        rawPreview: JSON.stringify(payload).slice(0, 200),
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
 async function fetchEastmoneyKlineHigh(
   def: EastmoneyTargetDef,
   ts: number
 ): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
-  const ep = getEndpointUrl(
-    'em-push2his',
-    `/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55&klt=101&fqt=1&end=20500101&lmt=500&_=${ts}`
-  );
   try {
-    const { res } = await httpGetTextWithRetry(ep.url, { headers: ep.headers, timeoutMs: 7000 }, 1, 350);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = JSON.parse(res.text) as {
-      data?: { name?: string; klines?: string[] } | null;
-    };
-    const klines = json?.data?.klines || [];
+    const res = await fetchEastmoneyKlineByJsonp(def.secid, 500);
     let bestHigh = 0;
     let bestDate = '';
-    for (const line of klines) {
-      const cols = line.split(',');
-      if (cols.length < 5) continue;
-      const h = parseFloat(cols[3]);
-      if (Number.isFinite(h) && h > bestHigh) {
-        bestHigh = h;
-        bestDate = cols[0];
+    for (const p of res.points) {
+      if (Number.isFinite(p.high) && p.high > bestHigh) {
+        bestHigh = p.high;
+        bestDate = p.date;
       }
     }
     const ok = bestHigh > 0;
     return {
       id: def.id,
       info: ok
-        ? { high: bestHigh, highDate: bestDate, highSource: `东财K线(${def.secid}·500日)` }
+        ? { high: bestHigh, highDate: bestDate, highSource: `东财JSONP K线(${def.secid}·500日)` }
         : null,
       log: {
         id: `em-kline-${def.id}-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财K线 ${def.name} (${def.secid})`,
-        url: ep.url,
-        status: res.status,
-        rawPreview: res.text.slice(0, 200),
+        source: `东财K线 [JSONP] ${def.name} (${def.secid})`,
+        url: res.url,
+        status: `JSONP ${res.elapsedMs}ms`,
+        rawPreview: res.rawPreview,
         parsedSummary: ok
-          ? `近${klines.length}日最高 ${bestHigh} (${bestDate}) [name=${json?.data?.name || ''}]`
+          ? `方式=JSONP | 耗时=${res.elapsedMs}ms (尝试${res.attempts}次) | ${res.points.length}根 | 最高=${bestHigh} (${bestDate})`
           : '未解析到有效K线高点',
         ok,
       },
@@ -874,11 +1018,11 @@ async function fetchEastmoneyKlineHigh(
       log: {
         id: `em-kline-${def.id}-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财K线 ${def.name} (${def.secid})`,
-        url: ep.url,
-        status: 'ERR',
+        source: `东财K线 [JSONP] ${def.name} (${def.secid})`,
+        url: `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&lmt=500`,
+        status: 'JSONP_ERR',
         rawPreview: reason,
-        parsedSummary: `东财K线前高拉取失败：${reason}`,
+        parsedSummary: `方式=JSONP | 失败：${reason}`,
         ok: false,
       },
     };
@@ -1309,68 +1453,40 @@ const RANGE_DAYS: Record<KlineRange, number> = {
 };
 
 /**
- * Unified Eastmoney historical daily OHLC K-line series (`push2his.eastmoney.com`).
+ * Unified Eastmoney historical daily OHLC K-line series via WebView JSONP (`push2his.eastmoney.com`).
  * Uses the exact same `secid` from `EM_TARGET_DEFS` (e.g. `100.NDX100` for Nasdaq-100).
- * Strictly NO silent mock fallback — throws descriptive Error on failure.
+ * Strictly bypasses `com.android.okhttp` / `CapacitorHttp`!
  */
 export async function fetchIndexKlineSeries(
   indexId: CoreIndexId,
   range: KlineRange
 ): Promise<IndexKlineSeries> {
-  const ts = Date.now();
   const limit = RANGE_DAYS[range];
   const def = EM_TARGET_DEFS.find((d) => d.id === indexId);
   if (!def) {
     throw new Error(`未配置标的 ${indexId} 的东方财富 secid`);
   }
 
-  const ep = getEndpointUrl(
-    'em-push2his',
-    `/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55&klt=101&fqt=1&end=20500101&lmt=${limit}&_=${ts}`
-  );
-  const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
-  if (!res.ok) {
-    throw new Error(`历史走势拉取失败（东财K线 ${def.secid} HTTP ${res.status}）`);
-  }
+  const res = await fetchEastmoneyKlineByJsonp(def.secid, limit);
 
-  let json: { data?: { name?: string; klines?: string[] } | null };
-  try {
-    json = JSON.parse(res.text);
-  } catch (err) {
-    throw new Error(`东财K线解析异常：${describeError(err)}`);
-  }
-
-  const rows = json?.data?.klines || [];
-  const points: IndexKlinePoint[] = [];
-  for (const line of rows) {
-    // f51=date, f52=open, f53=close, f54=high, f55=low
-    const cols = line.split(',');
-    if (cols.length < 5) continue;
-    const date = cols[0].trim();
-    const open = parseFloat(cols[1]);
-    const close = parseFloat(cols[2]);
-    const high = parseFloat(cols[3]);
-    const low = parseFloat(cols[4]);
-    if (!date || !Number.isFinite(close) || close <= 0) continue;
-    points.push({
-      date,
-      open: Number.isFinite(open) ? open : close,
-      close,
-      high: Number.isFinite(high) ? high : close,
-      low: Number.isFinite(low) ? low : close,
-    });
-  }
-
-  if (points.length === 0) {
-    throw new Error(`未获取到 ${def.secid} 有效历史 K 线数据`);
-  }
+  logDebug({
+    id: `em-detail-kline-${def.id}-${Date.now()}`,
+    timestamp: formatShortTime(),
+    source: `东财详情K线 [JSONP] ${def.name} (${def.secid})`,
+    url: res.url,
+    status: `JSONP ${res.elapsedMs}ms`,
+    rawPreview: res.rawPreview,
+    parsedSummary: `方式=JSONP | 耗时=${res.elapsedMs}ms (尝试${res.attempts}次) | ${res.points.length}根`,
+    ok: true,
+  });
 
   return {
     id: indexId,
     range,
-    points,
-    sourceLabel: `东财K线 (${def.secid}${json?.data?.name ? ` · ${json.data.name}` : ''})`,
+    points: res.points,
+    sourceLabel: `东财JSONP (${def.secid}${res.name ? ` · ${res.name}` : ''}) · ${res.elapsedMs}ms`,
   };
 }
+
 
 

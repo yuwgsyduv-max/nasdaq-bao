@@ -38,6 +38,9 @@ export interface CoreIndexQuote {
   marketType: MarketType;
   price: number; // current
   prevClose: number; // 昨收价
+  open?: number; // 今开 (f17 / f46)
+  high?: number; // 最高 (f15 / f44)
+  low?: number; // 最低 (f16 / f45)
   allTimeHigh: number;
   highDate?: string; // date of historical K-line high (YYYY-MM-DD)
   highSource?: string; // e.g. '腾讯K线(500日)' / '新浪K线(500日)'

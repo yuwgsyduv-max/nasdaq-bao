@@ -397,72 +397,168 @@ export async function matchFundCodeWithShareClass(
   };
 }
 
-/**
- * Free 100% offline on-device OCR pipeline:
- * 1. ML Kit Chinese Bundled OCR (native Capacitor plugin, returns pixel boxes + confidence)
- * 2. Pure coordinate layout parser (`parseOcrLayout`)
- * 3. Eastmoney FundSearch fuzzy matching with strict A/C/E share-class verification
- * Strictly NO silent mock fallback!
- */
-export async function recognizeHoldingsOffline(
-  file: File,
-  defaultAccountName = '支付宝'
-): Promise<{ items: OcrParsedItem[]; engine: string; rawHint: string }> {
-  const defaultAccount = inferAccountFromFileName(file.name, defaultAccountName);
-  const ocrOut = await runOfflineChineseOcr(file);
-  const layout = parseOcrLayout(ocrOut.boxes, ocrOut.imageWidth, ocrOut.imageHeight);
+export class OfflineOcrBatchError extends Error {
+  rawBoxDebugText: string;
+  constructor(message: string, rawBoxDebugText = '') {
+    super(message);
+    this.name = 'OfflineOcrBatchError';
+    this.rawBoxDebugText = rawBoxDebugText;
+  }
+}
 
-  if (layout.rows.length === 0) {
-    throw new Error(
-      `离线 OCR 已识别 ${ocrOut.boxes.length} 个文字框，但未解析出基金持仓行（已过滤噪声 ${layout.filteredNoiseCount} 项），请尝试截取完整的基金持仓列表区域。`
-    );
+function formatRawBoxesDebug(
+  fileName: string,
+  boxes: Array<{ text: string; nx1: number; ny1: number; nw: number; nh: number }>
+): string {
+  const header = `=== ${fileName} (${boxes.length} 行) ===`;
+  const lines = boxes.map(
+    (b) => `[x=${b.nx1.toFixed(3)}, y=${b.ny1.toFixed(3)}, w=${b.nw.toFixed(3)}, h=${b.nh.toFixed(3)}] ${b.text}`
+  );
+  return [header, ...lines].join('\n');
+}
+
+function dedupeLocalOcrItems(items: OcrParsedItem[]): OcrParsedItem[] {
+  const map = new Map<string, OcrParsedItem>();
+  for (const it of items) {
+    const cleanName = cleanOcrFundName(it.fundName).toUpperCase();
+    const key = /^\d{6}$/.test(it.fundCode) ? `CODE:${it.fundCode}` : `NAME:${cleanName}`;
+    if (!map.has(key)) {
+      map.set(key, it);
+    }
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * 100% pure-local, zero API Key, zero cloud LLM batch offline OCR pipeline:
+ * 1. ML Kit Chinese Bundled OCR (Line-level bounding boxes + imageWidth/imageHeight)
+ * 2. Pure 4-bucket fixed-X Alipay 「全部持有」 layout parser (`parseOcrLayout`)
+ * 3. Dedupe across multiple screenshots preserving A/C/E share class coexistence
+ * 4. Eastmoney FundSearch fuzzy matching with strict A/C/E suffix check & `qdii_global` classification
+ */
+export async function recognizeHoldingsOfflineBatch(
+  files: File[],
+  defaultAccountName = '支付宝',
+  onProgress?: (msg: string) => void
+): Promise<{
+  items: OcrParsedItem[];
+  engine: string;
+  rawBoxDebugText: string;
+  rawHint: string;
+}> {
+  if (files.length === 0) {
+    throw new OfflineOcrBatchError('请至少选择 1 张持仓截图');
   }
 
-  const matchedItems = await Promise.all(
-    layout.rows.map(async (row, idx): Promise<OcrParsedItem> => {
-      const cleanedName = cleanOcrFundName(row.fund_name);
-      const matched = await matchFundCodeWithShareClass(cleanedName, row.fund_code);
-      const classMismatch =
-        Boolean(row.share_class && matched.matchedShareClass && row.share_class !== matched.matchedShareClass);
-      const finalCode = classMismatch ? '' : matched.code;
-      const finalConf = classMismatch ? Math.min(row.confidence, 0.65) : row.confidence;
+  let engine = 'mlkit-chinese-bundled';
+  const rawParts: string[] = [];
+  const allParsed: OcrParsedItem[] = [];
+  const headerLabels: string[] = [];
+  let usedFallbackAny = false;
 
-      return {
-        id: `ocr-local-${Date.now()}-${idx}`,
-        selected: !row.amountMissing,
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const tag = files.length > 1 ? `(${i + 1}/${files.length}) ` : '';
+    onProgress?.(`${tag}正在离线提取行级文字与 4 列坐标...`);
+
+    const defaultAccount = inferAccountFromFileName(file.name, defaultAccountName);
+    const ocrOut = await runOfflineChineseOcr(file);
+    engine = ocrOut.engine || engine;
+
+    const layout = parseOcrLayout(ocrOut.boxes, ocrOut.imageWidth, ocrOut.imageHeight);
+    rawParts.push(formatRawBoxesDebug(file.name, layout.normalizedBoxes));
+
+    if (layout.usedFallbackBuckets) usedFallbackAny = true;
+    if (layout.header && headerLabels.length === 0) {
+      headerLabels.push(...layout.header.columns.map((c) => c.label));
+    }
+
+    for (let idx = 0; idx < layout.rows.length; idx++) {
+      const row = layout.rows[idx];
+      const cleanedName = cleanOcrFundName(row.fund_name);
+      const isCash = row.asset_type === 'cash';
+      allParsed.push({
+        id: `ocr-local-${Date.now()}-${i}-${idx}`,
+        // Cash/money-market items (e.g. 余额宝) default unchecked so they don't mix into index funds
+        selected: !isCash && !row.amountMissing,
         fundName: cleanedName,
-        fundCode: finalCode,
-        marketType: matched.marketType,
+        fundCode: row.fund_code,
+        marketType: isCash ? 'bond' : inferMarketType(cleanedName, row.fund_code),
         accountName: defaultAccount,
         marketValue: row.hold_amount ?? 0,
         holdingProfit: row.hold_profit ?? 0,
         profitMissing: row.profitMissing,
         dailyProfitHint: row.daily_profit,
         totalProfitHint: row.total_profit,
+        holdProfitRate: row.hold_profit_rate,
+        assetType: row.asset_type,
+        confidence: row.confidence,
+      });
+    }
+  }
+
+  const rawBoxDebugText = rawParts.join('\n\n');
+
+  if (allParsed.length === 0) {
+    throw new OfflineOcrBatchError(
+      '离线 OCR 已识别到文字，但未解析出有效持仓行。可展开下方「查看/复制原始识别框」排查截图排版或是否裁切过多。',
+      rawBoxDebugText
+    );
+  }
+
+  const deduped = dedupeLocalOcrItems(allParsed);
+
+  onProgress?.(`正在为 ${deduped.length} 项记录匹配东财 6 位代码与 A/C 份额...`);
+  const matchedItems = await Promise.all(
+    deduped.map(async (item): Promise<OcrParsedItem> => {
+      if (item.assetType === 'cash') return item;
+      const targetClass = extractShareClass(item.fundName);
+      const matched = await matchFundCodeWithShareClass(item.fundName, item.fundCode);
+      const classMismatch = Boolean(
+        targetClass && matched.matchedShareClass && targetClass !== matched.matchedShareClass
+      );
+      const finalCode = classMismatch ? '' : matched.code;
+      const finalConf = classMismatch ? Math.min(item.confidence, 0.65) : item.confidence;
+      return {
+        ...item,
+        fundCode: finalCode,
+        marketType: matched.marketType,
         confidence: finalConf,
       };
     })
   );
 
-  const missingProfitCount = matchedItems.filter((i) => i.profitMissing).length;
-  const missingCodeCount = matchedItems.filter((i) => !i.fundCode).length;
+  const fundCount = matchedItems.filter((i) => i.assetType !== 'cash').length;
+  const cashCount = matchedItems.filter((i) => i.assetType === 'cash').length;
+  const missingProfitCount = matchedItems.filter((i) => i.assetType !== 'cash' && i.profitMissing).length;
+  const missingCodeCount = matchedItems.filter((i) => i.assetType !== 'cash' && !i.fundCode).length;
   const lowConfCount = matchedItems.filter((i) => i.confidence < 0.78).length;
 
-  const headerNote = layout.header
-    ? `表头识别：${layout.header.columns.map((c) => c.label).join(' / ')}`
-    : '未检测到标准表头，已按左右排版解析';
+  const headerNote =
+    headerLabels.length > 0 && !usedFallbackAny
+      ? `表头：${headerLabels.join(' / ')}`
+      : '已启用默认 4 列 X 区间兜底';
 
   const alerts: string[] = [];
-  if (missingProfitCount > 0) alerts.push(`${missingProfitCount} 只缺累计持有收益`);
-  if (missingCodeCount > 0) alerts.push(`${missingCodeCount} 只缺基金代码`);
-  if (lowConfCount > 0) alerts.push(`${lowConfCount} 只置信度偏低`);
+  if (missingProfitCount > 0) alerts.push(`${missingProfitCount} 只缺持有收益`);
+  if (missingCodeCount > 0) alerts.push(`${missingCodeCount} 只缺代码`);
+  if (lowConfCount > 0) alerts.push(`${lowConfCount} 只置信偏低`);
 
   return {
     items: matchedItems,
-    engine: ocrOut.engine,
-    rawHint: `端侧离线 OCR（${ocrOut.engine}）解析出 ${matchedItems.length} 只基金 · ${headerNote}${
-      alerts.length > 0 ? ` · 请重点标黄核对：${alerts.join('、')}` : ' · 请对照上方缩略图核对后入库'
-    }`,
+    engine,
+    rawBoxDebugText,
+    rawHint: `100% 本地离线 OCR（${engine}）合并 ${files.length} 张截图：${fundCount} 只基金${
+      cashCount > 0 ? ` + ${cashCount} 项现金（已默认取消勾选）` : ''
+    } · ${headerNote}${alerts.length > 0 ? ` · 请重点核对：${alerts.join('、')}` : ''}`,
   };
 }
+
+export async function recognizeHoldingsOffline(
+  file: File,
+  defaultAccountName = '支付宝'
+): Promise<{ items: OcrParsedItem[]; engine: string; rawBoxDebugText: string; rawHint: string }> {
+  return recognizeHoldingsOfflineBatch([file], defaultAccountName);
+}
+
 

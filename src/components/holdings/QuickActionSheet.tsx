@@ -13,7 +13,6 @@ import {
   Code2,
   AlertTriangle,
   Cpu,
-  Sparkles,
   Copy,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
@@ -23,14 +22,10 @@ import { FUND_PRESETS } from '../../utils/fundCatalog';
 import { calculateBuyOrder, calculateSellOrder, formatDateISO } from '../../utils/finance';
 import {
   OCR_EXTRACTION_PROMPT,
-  recognizeHoldingsScreenshot,
+  OfflineOcrBatchError,
+  recognizeHoldingsOfflineBatch,
 } from '../../services/ocrService';
-import {
-  buildCopyablePromptPackage,
-  cleanAndParseLlmJson,
-  recognizeHoldingsBatchHybrid,
-  TextLlmParseError,
-} from '../../services/ocrTextLlmService';
+import { cleanAndParseLlmJson } from '../../services/ocrTextLlmService';
 import { getExpectedConfirmDate, inferMarketType, MARKET_META } from '../../utils/marketRules';
 import type { MarketType, OcrParsedItem } from '../../types';
 
@@ -55,8 +50,6 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const holdings = useFundStore((s) => s.holdings);
   const watchlist = useFundStore((s) => s.watchlist);
   const activeAccountId = useFundStore((s) => s.activeAccountId);
-  const settings = useFundStore((s) => s.settings);
-  const setActiveTab = useFundStore((s) => s.setActiveTab);
 
   const addHoldingOrBuy = useFundStore((s) => s.addHoldingOrBuy);
   const sellHolding = useFundStore((s) => s.sellHolding);
@@ -85,7 +78,6 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
 
   // OCR state
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const visionFileInputRef = useRef<HTMLInputElement>(null);
   const [ocrStep, setOcrStep] = useState<'upload' | 'scanning' | 'review'>('upload');
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   const [thumbExpanded, setThumbExpanded] = useState(false);
@@ -95,21 +87,9 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const [ocrItems, setOcrItems] = useState<OcrParsedItem[]>([]);
   const [overwriteExisting, setOverwriteExisting] = useState(true);
   const [lastCoordText, setLastCoordText] = useState('');
-  const [lastRawLlmResponse, setLastRawLlmResponse] = useState('');
   const [showDebugTexts, setShowDebugTexts] = useState(false);
   const [showPromptJson, setShowPromptJson] = useState(false);
   const [rawJsonInput, setRawJsonInput] = useState('');
-
-  const hasTextLlm = Boolean(
-    settings.textLlmBaseUrl?.trim() &&
-      settings.textLlmApiKey?.trim() &&
-      settings.textLlmModel?.trim()
-  );
-
-  const hasVisionApi = Boolean(
-    (settings.ocrApiBaseUrl?.trim() && settings.ocrApiKey?.trim()) ||
-      settings.ocrApiEndpoint?.trim()
-  );
 
   React.useEffect(() => {
     if (!open) return;
@@ -222,7 +202,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     }
   };
 
-  const handleHybridBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOfflineBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = Array.from(e.target.files || []);
     e.target.value = '';
     if (fileList.length === 0) return;
@@ -233,68 +213,29 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     setThumbExpanded(false);
     setOcrError(null);
     setLastCoordText('');
-    setLastRawLlmResponse('');
     setShowDebugTexts(false);
-    setOcrSourceLabel(`正在运行端侧 ML Kit 提取行级坐标文本...`);
+    setOcrSourceLabel('正在运行 100% 本地 ML Kit 离线 OCR + 4 列坐标解析...');
     setOcrStep('scanning');
 
     try {
-      const res = await recognizeHoldingsBatchHybrid(
+      const res = await recognizeHoldingsOfflineBatch(
         fileList,
-        {
-          baseUrl: settings.textLlmBaseUrl || '',
-          apiKey: settings.textLlmApiKey || '',
-          model: settings.textLlmModel || '',
-        },
         accounts[0]?.name || '支付宝',
         (msg) => setOcrSourceLabel(msg)
       );
-      setLastCoordText(res.combinedCoordText);
-      setLastRawLlmResponse(res.rawResponses.join('\n\n---\n\n'));
+      setLastCoordText(res.rawBoxDebugText);
       setOcrItems(res.items);
       setOcrHint(res.rawHint);
       setOcrStep('review');
     } catch (err) {
-      if (err instanceof TextLlmParseError) {
-        setLastCoordText(err.coordText);
-        setLastRawLlmResponse(err.rawResponse);
-        setShowDebugTexts(Boolean(err.coordText || err.rawResponse));
+      if (err instanceof OfflineOcrBatchError) {
+        setLastCoordText(err.rawBoxDebugText);
+        setShowDebugTexts(Boolean(err.rawBoxDebugText));
       }
-      const msg = err instanceof Error ? err.message : '识别失败，请查看错误提示';
+      const msg = err instanceof Error ? err.message : '离线 OCR 解析失败，请查看原始识别框';
       setOcrError(msg);
       setOcrStep('upload');
-      showToast('识别未完成，可展开查看坐标文本与原始响应', 'error');
-    }
-  };
-
-  const handleVisionFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    previewUrls.forEach((u) => URL.revokeObjectURL(u));
-    const url = URL.createObjectURL(file);
-    setPreviewUrls([url]);
-    setThumbExpanded(false);
-    setOcrError(null);
-    setOcrSourceLabel('正在调用已配置的视觉模型 API 识别...');
-    setOcrStep('scanning');
-    try {
-      const res = await recognizeHoldingsScreenshot(file, {
-        apiEndpoint: settings.ocrApiEndpoint,
-        provider: settings.ocrProvider,
-        apiBaseUrl: settings.ocrApiBaseUrl,
-        apiKey: settings.ocrApiKey,
-        model: settings.ocrModel,
-        defaultAccountName: accounts[0]?.name || '支付宝',
-      });
-      setOcrItems(res.items);
-      setOcrHint(res.rawHint);
-      setOcrStep('review');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '视觉识别失败，请检查接口配置后重试';
-      setOcrError(msg);
-      setOcrStep('upload');
-      showToast('截图识别未完成，请查看错误提示', 'error');
+      showToast('离线识别未解析出持仓，可展开原始识别框排查', 'error');
     }
   };
 
@@ -334,7 +275,6 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     setOcrHint('');
     setOcrError(null);
     setLastCoordText('');
-    setLastRawLlmResponse('');
     setShowDebugTexts(false);
   };
 
@@ -675,77 +615,41 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{ocrError}</span>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {lastCoordText && (
+                  {lastCoordText && (
+                    <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() =>
-                          void copyTextSafe('坐标文本 + Prompt', buildCopyablePromptPackage(lastCoordText))
-                        }
+                        onClick={() => void copyTextSafe('原始识别框', lastCoordText)}
                         className="px-3 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold flex items-center gap-1"
                       >
                         <Copy className="w-3 h-3" />
-                        复制坐标文本 + Prompt
+                        复制原始识别框
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleResetOcr();
-                        onClose();
-                        setActiveTab('tools');
-                      }}
-                      className="px-3 py-1.5 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
-                    >
-                      前往「工具」配置免费模型 Key
-                    </button>
-                    {(lastCoordText || lastRawLlmResponse) && (
                       <button
                         type="button"
                         onClick={() => setShowDebugTexts((v) => !v)}
                         className="px-3 py-1.5 rounded-full bg-white text-[#555550] text-[10.5px] font-bold border border-black/10"
                       >
-                        {showDebugTexts ? '收起调试文本' : '展开坐标文本 / LLM 原始响应'}
+                        {showDebugTexts ? '收起原始识别框' : '查看原始识别框'}
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
-                  {showDebugTexts && (lastCoordText || lastRawLlmResponse) && (
-                    <div className="space-y-2 pt-1">
-                      {lastCoordText && (
-                        <div className="rounded-xl bg-white p-2 space-y-1">
-                          <div className="flex items-center justify-between text-[9.5px] font-bold text-[#111111]">
-                            <span>ML Kit 行级坐标文本</span>
-                            <button
-                              type="button"
-                              onClick={() => void copyTextSafe('ML Kit 坐标文本', lastCoordText)}
-                              className="text-[#4A2FC7] font-semibold"
-                            >
-                              复制
-                            </button>
-                          </div>
-                          <pre className="text-[9px] text-[#555550] max-h-28 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
-                            {lastCoordText}
-                          </pre>
-                        </div>
-                      )}
-                      {lastRawLlmResponse && (
-                        <div className="rounded-xl bg-white p-2 space-y-1">
-                          <div className="flex items-center justify-between text-[9.5px] font-bold text-[#111111]">
-                            <span>LLM 原始响应</span>
-                            <button
-                              type="button"
-                              onClick={() => void copyTextSafe('LLM 原始响应', lastRawLlmResponse)}
-                              className="text-[#4A2FC7] font-semibold"
-                            >
-                              复制
-                            </button>
-                          </div>
-                          <pre className="text-[9px] text-[#555550] max-h-28 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
-                            {lastRawLlmResponse}
-                          </pre>
-                        </div>
-                      )}
+                  {showDebugTexts && lastCoordText && (
+                    <div className="rounded-xl bg-white p-2 space-y-1">
+                      <div className="flex items-center justify-between text-[9.5px] font-bold text-[#111111]">
+                        <span>原始识别框（归一化 x, y, w, h）</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyTextSafe('原始识别框', lastCoordText)}
+                          className="text-[#4A2FC7] font-semibold"
+                        >
+                          复制
+                        </button>
+                      </div>
+                      <pre className="text-[9px] text-[#555550] max-h-36 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
+                        {lastCoordText}
+                      </pre>
                     </div>
                   )}
                 </div>
@@ -756,14 +660,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 type="file"
                 accept="image/*"
                 multiple
-                onChange={handleHybridBatchUpload}
-                className="hidden"
-              />
-              <input
-                ref={visionFileInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleVisionFileUpload}
+                onChange={handleOfflineBatchUpload}
                 className="hidden"
               />
 
@@ -776,28 +673,14 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   <Cpu className="w-5 h-5" />
                 </div>
                 <div className="text-sm font-bold text-[#111111]">
-                  选择截图（支持多图）：端侧 OCR + 免费文本模型
+                  选择「全部持有」截图（100% 离线 · 支持多图）
                 </div>
                 <div className="text-[11px] text-[#8A8A86] leading-relaxed text-center">
-                  不上传原图 · 仅发送行级坐标文本至{' '}
-                  <strong className="text-[#111111]">
-                    {hasTextLlm ? settings.textLlmModel : '免费文本模型（未配 Key 可复制文本）'}
-                  </strong>
+                  零 API Key · 不调用任何云端大模型 · 不上传图片
                   <br />
-                  自动合并两屏截图 · 区分 A/C 份额 · 过滤余额宝现金项
+                  4 列固定 X 区间对齐 · 自动区分 A/C 份额 · 过滤余额宝
                 </div>
               </button>
-
-              {hasVisionApi && (
-                <button
-                  type="button"
-                  onClick={() => visionFileInputRef.current?.click()}
-                  className="w-full py-2.5 px-3 rounded-full bg-white border border-black/[0.08] text-[#111111] text-[11px] font-semibold flex items-center justify-center gap-1.5"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#5C4406]" />
-                  改用旧版视觉模型 API 识别（可选）
-                </button>
-              )}
 
               <button
                 type="button"
@@ -1136,6 +1019,33 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   </div>
                 );
               })}
+
+              {lastCoordText && (
+                <div className="rounded-[18px] bg-[#F4F4F2] border border-black/[0.06] overflow-hidden">
+                  <div className="px-3 py-2 flex items-center justify-between text-[10.5px] font-bold text-[#555550]">
+                    <button
+                      type="button"
+                      onClick={() => setShowDebugTexts((v) => !v)}
+                      className="text-left flex-1"
+                    >
+                      {showDebugTexts ? '▾ 收起原始识别框' : '▸ 查看原始识别框（归一化 x, y, w, h）'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyTextSafe('原始识别框', lastCoordText)}
+                      className="shrink-0 px-2 py-0.5 rounded-full bg-white text-[#111111] border border-black/10 text-[9.5px] font-bold flex items-center gap-1"
+                    >
+                      <Copy className="w-2.5 h-2.5" />
+                      复制
+                    </button>
+                  </div>
+                  {showDebugTexts && (
+                    <pre className="px-3 pb-3 text-[9px] text-[#555550] max-h-44 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
+                      {lastCoordText}
+                    </pre>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
