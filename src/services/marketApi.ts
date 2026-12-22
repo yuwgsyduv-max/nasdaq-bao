@@ -167,11 +167,23 @@ function getEndpointUrl(
       : proxyBaseUrl
         ? proxyBaseUrl.replace(/\/$/, '')
         : '/api/em-push2';
-    return { url: `${base}${path}`, headers: { Referer: 'https://quote.eastmoney.com/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://quote.eastmoney.com/',
+        ...(native ? { Connection: 'close' } : {}),
+      },
+    };
   }
   if (kind === 'em-push2his') {
     const base = native ? 'https://push2his.eastmoney.com' : '/api/em-push2his';
-    return { url: `${base}${path}`, headers: { Referer: 'https://quote.eastmoney.com/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://quote.eastmoney.com/',
+        ...(native ? { Connection: 'close' } : {}),
+      },
+    };
   }
   if (kind === 'em-fund') {
     const base = native ? 'https://api.fund.eastmoney.com' : '/api/em-fund';
@@ -419,14 +431,15 @@ export const EM_TARGET_DEFS: EastmoneyTargetDef[] = [
     name: '伦敦金 (国际)',
     marketType: 'gold',
     kind: 'fx_24h',
-    expectedNameKeywords: ['伦敦金', 'XAU', '现货黄金'],
+    expectedNameKeywords: ['黄金/美元', '黄金美元', '伦敦金', 'XAU', '现货黄金'],
     unit: 'USD/oz',
     tag: '国际金',
   },
 ];
 
 const EM_UT_TOKEN = 'fa5fd1943c7b386f172d6893dbfba10b';
-const EM_SNAPSHOT_FIELDS = 'f43,f44,f45,f46,f57,f58,f60,f124,f169,f170';
+const EM_BATCH_FIELDS = 'f12,f13,f14,f2,f18,f3,f124';
+const EM_SNAPSHOT_FIELDS = 'f43,f44,f45,f46,f57,f58,f60,f86,f124,f169,f170';
 
 function formatBeijingFromF124(f124: unknown): {
   valid: boolean;
@@ -507,11 +520,139 @@ function buildUnavailableQuote(
   };
 }
 
+async function httpGetTextWithRetry(
+  url: string,
+  options: {
+    headers?: Record<string, string>;
+    encoding?: 'utf-8' | 'gbk';
+    timeoutMs?: number;
+  },
+  maxRetries = 2,
+  retryDelayMs = 400
+): Promise<{ res: HttpGetResult; attempts: number }> {
+  let lastErr: unknown;
+  let lastRes: HttpGetResult | null = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await httpGetText(url, options);
+      if (res.ok) {
+        return { res, attempts: attempt + 1 };
+      }
+      lastRes = res;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < maxRetries) {
+      await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs));
+    }
+  }
+
+  if (lastRes) {
+    return { res: lastRes, attempts: maxRetries + 1 };
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+export interface BatchRowRaw {
+  f12?: string;
+  f13?: number | string;
+  f14?: string;
+  f2?: number | string;
+  f18?: number | string;
+  f3?: number | string;
+  f124?: number | string;
+}
+
+export function parseEastmoneyBatchSnapshot(
+  rawText: string,
+  defs: EastmoneyTargetDef[] = EM_TARGET_DEFS
+): {
+  quotes: Map<CoreIndexId, CoreIndexQuote>;
+  timestamps: Map<CoreIndexId, number>;
+  mismatchCount: number;
+  rowCount: number;
+} {
+  const json = JSON.parse(rawText) as {
+    data?: { diff?: BatchRowRaw[] } | null;
+  };
+  const rows = json?.data?.diff || [];
+  const quotes = new Map<CoreIndexId, CoreIndexQuote>();
+  const timestamps = new Map<CoreIndexId, number>();
+  let mismatchCount = 0;
+
+  for (const row of rows) {
+    const code = String(row.f12 ?? '').trim();
+    const market = String(row.f13 ?? '').trim();
+    const rowSecid = `${market}.${code}`;
+    const def = defs.find((d) => d.secid.toUpperCase() === rowSecid.toUpperCase());
+    if (!def) continue;
+
+    const officialName = String(row.f14 ?? '').trim();
+    const nameCheck = validateEastmoneyOfficialName(def, officialName);
+    if (!nameCheck.ok) {
+      mismatchCount += 1;
+      quotes.set(
+        def.id,
+        buildUnavailableQuote(def, nameCheck.reason || '标的映射异常', {
+          officialName,
+          mappingMismatch: true,
+        })
+      );
+      continue;
+    }
+
+    const price = Number(row.f2);
+    const prevClose = Number(row.f18);
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
+      quotes.set(
+        def.id,
+        buildUnavailableQuote(def, `批量价格字段无效 (f2=${String(row.f2)}, f18=${String(row.f18)})`, {
+          officialName,
+        })
+      );
+      continue;
+    }
+
+    const changePct = verifiedChangePct(price, prevClose);
+    const rawTs = Number(row.f124 ?? 0);
+    const bjt = formatBeijingFromF124(rawTs);
+    if (bjt.valid) {
+      timestamps.set(def.id, rawTs);
+    }
+    const session = bjt.valid
+      ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+      : { isTrading: false, statusLabel: '时间缺失' };
+
+    quotes.set(def.id, {
+      id: def.id,
+      symbol: def.symbol,
+      name: def.name,
+      marketType: def.marketType,
+      price,
+      prevClose,
+      allTimeHigh: 0,
+      changePct,
+      quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
+      quoteDate: bjt.date,
+      statusLabel: session.statusLabel,
+      isTrading: session.isTrading,
+      source: 'eastmoney',
+      secid: def.secid,
+      officialName,
+      unit: def.unit,
+      tag: def.tag,
+    });
+  }
+
+  return { quotes, timestamps, mismatchCount, rowCount: rows.length };
+}
+
 async function fetchEastmoneyStockSnapshot(
   def: EastmoneyTargetDef,
   ts: number,
   proxyBaseUrl?: string
-): Promise<{ quote: CoreIndexQuote; log: MarketDebugLog }> {
+): Promise<{ quote: CoreIndexQuote; rawTs: number; log: MarketDebugLog }> {
   const ep = getEndpointUrl(
     'em-push2',
     `/api/qt/stock/get?ut=${EM_UT_TOKEN}&invt=2&fltt=2&fields=${EM_SNAPSHOT_FIELDS}&secid=${encodeURIComponent(def.secid)}&_=${ts}`,
@@ -519,15 +660,21 @@ async function fetchEastmoneyStockSnapshot(
   );
 
   try {
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 6500 });
+    const { res, attempts } = await httpGetTextWithRetry(
+      ep.url,
+      { headers: ep.headers, timeoutMs: 6500 },
+      2,
+      400
+    );
     if (!res.ok) {
-      const reason = `HTTP ${res.status}`;
+      const reason = `HTTP ${res.status} (尝试${attempts}次)`;
       return {
         quote: buildUnavailableQuote(def, `东财接口请求失败（${reason}）`),
+        rawTs: 0,
         log: {
           id: `em-${def.id}-${ts}`,
           timestamp: formatShortTime(),
-          source: `东财 ${def.name} (${def.secid})`,
+          source: `东财补拉 ${def.name} (${def.secid})`,
           url: ep.url,
           status: res.status,
           rawPreview: res.text.slice(0, 220),
@@ -547,7 +694,8 @@ async function fetchEastmoneyStockSnapshot(
         f57?: string;
         f58?: string;
         f60?: number | string;
-        f124?: number;
+        f86?: number | string;
+        f124?: number | string;
         f169?: number | string;
         f170?: number | string;
       } | null;
@@ -557,10 +705,11 @@ async function fetchEastmoneyStockSnapshot(
     if (!d) {
       return {
         quote: buildUnavailableQuote(def, `东财返回空数据（rc=${String(json?.rc ?? 'unknown')}）`),
+        rawTs: 0,
         log: {
           id: `em-${def.id}-${ts}`,
           timestamp: formatShortTime(),
-          source: `东财 ${def.name} (${def.secid})`,
+          source: `东财补拉 ${def.name} (${def.secid})`,
           url: ep.url,
           status: res.status,
           rawPreview: res.text.slice(0, 220),
@@ -578,10 +727,11 @@ async function fetchEastmoneyStockSnapshot(
           officialName,
           mappingMismatch: true,
         }),
+        rawTs: 0,
         log: {
           id: `em-${def.id}-${ts}`,
           timestamp: formatShortTime(),
-          source: `东财 ${def.name} (${def.secid})`,
+          source: `东财补拉 ${def.name} (${def.secid})`,
           url: ep.url,
           status: res.status,
           rawPreview: res.text.slice(0, 220),
@@ -597,10 +747,11 @@ async function fetchEastmoneyStockSnapshot(
       const reason = `价格字段无效 (f43=${String(d.f43)}, f60=${String(d.f60)})`;
       return {
         quote: buildUnavailableQuote(def, reason, { officialName }),
+        rawTs: 0,
         log: {
           id: `em-${def.id}-${ts}`,
           timestamp: formatShortTime(),
-          source: `东财 ${def.name} (${def.secid})`,
+          source: `东财补拉 ${def.name} (${def.secid})`,
           url: ep.url,
           status: res.status,
           rawPreview: res.text.slice(0, 220),
@@ -610,12 +761,12 @@ async function fetchEastmoneyStockSnapshot(
       };
     }
 
-    // Strict verified changePct from real float price & prevClose
     const changePct = verifiedChangePct(price, prevClose);
     const reportedPct = Number(d.f170);
 
-    // Strictly derive status timestamp from f124 (Beijing Time); NEVER substitute local phone time!
-    const bjt = formatBeijingFromF124(d.f124);
+    // Compatible timestamp read: stock/get uses f86, ulist.np/get uses f124 (both Unix seconds)
+    const rawTs = Number(d.f124 ?? d.f86 ?? 0);
+    const bjt = formatBeijingFromF124(rawTs);
     const session = bjt.valid
       ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
       : { isTrading: false, statusLabel: '时间缺失' };
@@ -642,23 +793,24 @@ async function fetchEastmoneyStockSnapshot(
 
     const log: MarketDebugLog = {
       id: `em-${def.id}-${ts}`,
-      timestamp: bjt.valid ? bjt.full : 'f124缺失',
-      source: `东财 ${def.name} (${def.secid})`,
+      timestamp: bjt.valid ? bjt.full : '时间戳缺失',
+      source: `东财补拉 ${def.name} (${def.secid})`,
       url: ep.url,
       status: res.status,
       rawPreview: res.text.slice(0, 240),
-      parsedSummary: `f58=${officialName} | f43=${price} | f60=${prevClose} | f170=${Number.isFinite(reportedPct) ? `${reportedPct}%` : `${(changePct * 100).toFixed(2)}%`} | f124=${bjt.valid ? bjt.full : '缺失'}`,
+      parsedSummary: `f58=${officialName} | f43=${price} | f60=${prevClose} | f170=${Number.isFinite(reportedPct) ? `${reportedPct}%` : `${(changePct * 100).toFixed(2)}%`} | f124/f86=${bjt.valid ? bjt.full : '缺失'}`,
       ok: true,
     };
-    return { quote, log };
+    return { quote, rawTs: bjt.valid ? rawTs : 0, log };
   } catch (err) {
     const reason = describeError(err);
     return {
       quote: buildUnavailableQuote(def, `东财请求异常：${reason}`),
+      rawTs: 0,
       log: {
         id: `em-${def.id}-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财 ${def.name} (${def.secid})`,
+        source: `东财补拉 ${def.name} (${def.secid})`,
         url: ep.url,
         status: 'ERR',
         rawPreview: reason,
@@ -678,7 +830,7 @@ async function fetchEastmoneyKlineHigh(
     `/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55&klt=101&fqt=1&end=20500101&lmt=500&_=${ts}`
   );
   try {
-    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 7000 });
+    const { res } = await httpGetTextWithRetry(ep.url, { headers: ep.headers, timeoutMs: 7000 }, 1, 350);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = JSON.parse(res.text) as {
       data?: { name?: string; klines?: string[] } | null;
@@ -687,7 +839,6 @@ async function fetchEastmoneyKlineHigh(
     let bestHigh = 0;
     let bestDate = '';
     for (const line of klines) {
-      // f51=date, f52=open, f53=close, f54=high, f55=low
       const cols = line.split(',');
       if (cols.length < 5) continue;
       const h = parseFloat(cols[3]);
@@ -763,11 +914,12 @@ export class MarketFetchError extends Error {
 
 /**
  * Strictly unified Eastmoney-only market snapshot fetcher:
- * - Zero fallback to Tencent / Sina / hardcoded mock data!
- * - `fltt=2` real float values + `f58` official name validation
- * - `f124` Beijing timestamp (never overwritten by phone clock on failure/missing)
- * - Batched concurrency (3 at a time, 80ms gap) to reduce Eastmoney rate limiting
- * - 500-day historical highs via `push2his.eastmoney.com` using the exact same `secid` (e.g. `100.NDX100`)
+ * 1. PRIMARY: Single batched `push2.eastmoney.com/api/qt/ulist.np/get` request (`Connection: close`, 2x retry @ 400ms)
+ *    to eliminate `unexpected end of stream` caused by concurrent `stock/get` connections.
+ * 2. FALLBACK: Low-concurrency (`2`) `stock/get` ONLY for any individual target omitted by `ulist.np/get`,
+ *    reading `f124 ?? f86` for Beijing timestamps.
+ * 3. Top `lastUpdated` = latest valid Beijing timestamp across all succeeded quotes.
+ * 4. Dynamic 500-day K-line highs via `push2his.eastmoney.com` using the exact same `secid` (e.g. `100.NDX100`).
  */
 export async function fetchLatestMarketSnapshot(
   current: MarketSnapshot,
@@ -775,31 +927,96 @@ export async function fetchLatestMarketSnapshot(
 ): Promise<MarketSnapshot> {
   const ts = Date.now();
   const debugLogs: MarketDebugLog[] = [];
-
-  // 1. Fetch each target snapshot via Eastmoney stock/get with f58 validation & gentle throttling
-  const snapResults = await runBatched(EM_TARGET_DEFS, 3, 80, (def) =>
-    fetchEastmoneyStockSnapshot(def, ts, config?.proxyBaseUrl)
-  );
-
-  const orderedIndices: CoreIndexQuote[] = [];
   const quoteMap = new Map<CoreIndexId, CoreIndexQuote>();
-  const succeededDefs: EastmoneyTargetDef[] = [];
+  const tsMap = new Map<CoreIndexId, number>();
   let mismatchCount = 0;
 
-  for (let i = 0; i < snapResults.length; i++) {
-    const { quote, log } = snapResults[i];
-    const def = EM_TARGET_DEFS[i];
+  // --- 1. PRIMARY: Single batched ulist.np/get request ---
+  const secidsParam = EM_TARGET_DEFS.map((d) => d.secid).join(',');
+  const batchEp = getEndpointUrl(
+    'em-push2',
+    `/api/qt/ulist.np/get?fltt=2&invt=2&fields=${EM_BATCH_FIELDS}&secids=${secidsParam}&_=${ts}`,
+    config?.proxyBaseUrl
+  );
+
+  try {
+    const { res, attempts } = await httpGetTextWithRetry(
+      batchEp.url,
+      { headers: batchEp.headers, timeoutMs: 7000 },
+      2,
+      400
+    );
+    if (res.ok) {
+      const parsed = parseEastmoneyBatchSnapshot(res.text, EM_TARGET_DEFS);
+      for (const [id, q] of parsed.quotes.entries()) quoteMap.set(id, q);
+      for (const [id, t] of parsed.timestamps.entries()) tsMap.set(id, t);
+      mismatchCount += parsed.mismatchCount;
+      const okCount = Array.from(parsed.quotes.values()).filter((q) => q.source === 'eastmoney').length;
+      const log: MarketDebugLog = {
+        id: `em-batch-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财批量 ulist.np/get (尝试${attempts}次·${transportTag()})`,
+        url: batchEp.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 260),
+        parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${EM_TARGET_DEFS.length}，映射异常 ${parsed.mismatchCount}`,
+        ok: okCount > 0,
+      };
+      debugLogs.push(log);
+      logDebug(log);
+    } else {
+      const log: MarketDebugLog = {
+        id: `em-batch-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财批量 ulist.np/get (尝试${attempts}次·${transportTag()})`,
+        url: batchEp.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 260),
+        parsedSummary: `批量接口返回 HTTP ${res.status}，将低并发降级补拉`,
+        ok: false,
+      };
+      debugLogs.push(log);
+      logDebug(log);
+    }
+  } catch (err) {
+    const reason = describeError(err);
+    const log: MarketDebugLog = {
+      id: `em-batch-${ts}`,
+      timestamp: formatShortTime(),
+      source: `东财批量 ulist.np/get (${transportTag()})`,
+      url: batchEp.url,
+      status: 'ERR',
+      rawPreview: reason,
+      parsedSummary: `批量接口异常（${reason}），将低并发降级补拉`,
+      ok: false,
+    };
     debugLogs.push(log);
     logDebug(log);
-    orderedIndices.push(quote);
-    quoteMap.set(quote.id, quote);
-    if (quote.mappingMismatch) mismatchCount += 1;
-    if (quote.source === 'eastmoney' && !quote.error) {
-      succeededDefs.push(def);
+  }
+
+  // --- 2. FALLBACK: Low-concurrency (2) stock/get ONLY for targets missing from batch response ---
+  const missingDefs = EM_TARGET_DEFS.filter((def) => !quoteMap.has(def.id));
+  if (missingDefs.length > 0) {
+    const fallbackResults = await runBatched(missingDefs, 2, 160, (def) =>
+      fetchEastmoneyStockSnapshot(def, ts, config?.proxyBaseUrl)
+    );
+    for (const { quote, rawTs, log } of fallbackResults) {
+      debugLogs.push(log);
+      logDebug(log);
+      quoteMap.set(quote.id, quote);
+      if (rawTs > 0) tsMap.set(quote.id, rawTs);
+      if (quote.mappingMismatch) mismatchCount += 1;
     }
   }
 
-  // 2. If zero Eastmoney quotes succeeded, return explicit error state (still preserving per-card error info)
+  const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS.map(
+    (def) => quoteMap.get(def.id) || buildUnavailableQuote(def, '东财未返回该标的数据')
+  );
+  const succeededDefs = EM_TARGET_DEFS.filter((def) => {
+    const q = quoteMap.get(def.id);
+    return Boolean(q && q.source === 'eastmoney' && !q.error);
+  });
+
   if (succeededDefs.length === 0) {
     const sampleErr = orderedIndices.find((q) => q.error)?.error || '未知网络错误';
     throw new MarketFetchError(
@@ -808,11 +1025,11 @@ export async function fetchLatestMarketSnapshot(
     );
   }
 
-  // 3. Dynamic 500-day K-line high via Eastmoney push2his ONLY for succeeded targets
+  // --- 3. Dynamic 500-day K-line high via Eastmoney push2his (low concurrency 2) ---
   const klineDefs = succeededDefs.filter((d) =>
     ['ndx', 'spx', 'sse', 'csi300', 'chinext', 'star50', 'hsi', 'hstech', 'au9999', 'xau'].includes(d.id)
   );
-  const klineResults = await runBatched(klineDefs, 3, 80, (def) => fetchEastmoneyKlineHigh(def, ts));
+  const klineResults = await runBatched(klineDefs, 2, 120, (def) => fetchEastmoneyKlineHigh(def, ts));
 
   for (const kr of klineResults) {
     debugLogs.push(kr.log);
@@ -828,9 +1045,14 @@ export async function fetchLatestMarketSnapshot(
   const ndx = quoteMap.get('ndx');
   const fx = quoteMap.get('usdcnh');
   const failedCount = EM_TARGET_DEFS.length - succeededDefs.length;
-  const latestQuoteTime =
-    orderedIndices.find((q) => q.source === 'eastmoney' && q.quoteTime)?.quoteTime ||
-    current.lastUpdated;
+
+  // Compute the TRUE latest timestamp across all succeeded quotes
+  let maxTs = 0;
+  for (const t of tsMap.values()) {
+    if (t > maxTs) maxTs = t;
+  }
+  const latestBjt = formatBeijingFromF124(maxTs);
+  const latestQuoteTime = latestBjt.valid ? latestBjt.hhmm : current.lastUpdated;
 
   const dataSource: MarketSnapshot['dataSource'] =
     succeededDefs.length === EM_TARGET_DEFS.length ? 'eastmoney' : 'partial';
@@ -843,8 +1065,7 @@ export async function fetchLatestMarketSnapshot(
     usdCnhPrice: fx && fx.source === 'eastmoney' ? fx.price : 0,
     usdCnhChangePct: fx && fx.source === 'eastmoney' ? fx.changePct : 0,
     indices: orderedIndices,
-    // Strictly preserve API quote timestamp; do NOT overwrite with phone clock on partial failure
-    lastUpdated: failedCount === 0 ? latestQuoteTime : current.lastUpdated || latestQuoteTime,
+    lastUpdated: latestQuoteTime,
     dataSource,
     errorMessage:
       failedCount > 0

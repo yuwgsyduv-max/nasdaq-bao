@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Cpu,
   Sparkles,
+  Copy,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
@@ -22,10 +23,14 @@ import { FUND_PRESETS } from '../../utils/fundCatalog';
 import { calculateBuyOrder, calculateSellOrder, formatDateISO } from '../../utils/finance';
 import {
   OCR_EXTRACTION_PROMPT,
-  parseOcrJsonResponse,
-  recognizeHoldingsOffline,
   recognizeHoldingsScreenshot,
 } from '../../services/ocrService';
+import {
+  buildCopyablePromptPackage,
+  cleanAndParseLlmJson,
+  recognizeHoldingsBatchHybrid,
+  TextLlmParseError,
+} from '../../services/ocrTextLlmService';
 import { getExpectedConfirmDate, inferMarketType, MARKET_META } from '../../utils/marketRules';
 import type { MarketType, OcrParsedItem } from '../../types';
 
@@ -82,14 +87,24 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const visionFileInputRef = useRef<HTMLInputElement>(null);
   const [ocrStep, setOcrStep] = useState<'upload' | 'scanning' | 'review'>('upload');
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   const [thumbExpanded, setThumbExpanded] = useState(false);
   const [ocrSourceLabel, setOcrSourceLabel] = useState('');
   const [ocrHint, setOcrHint] = useState('');
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrItems, setOcrItems] = useState<OcrParsedItem[]>([]);
+  const [overwriteExisting, setOverwriteExisting] = useState(true);
+  const [lastCoordText, setLastCoordText] = useState('');
+  const [lastRawLlmResponse, setLastRawLlmResponse] = useState('');
+  const [showDebugTexts, setShowDebugTexts] = useState(false);
   const [showPromptJson, setShowPromptJson] = useState(false);
   const [rawJsonInput, setRawJsonInput] = useState('');
+
+  const hasTextLlm = Boolean(
+    settings.textLlmBaseUrl?.trim() &&
+      settings.textLlmApiKey?.trim() &&
+      settings.textLlmModel?.trim()
+  );
 
   const hasVisionApi = Boolean(
     (settings.ocrApiBaseUrl?.trim() && settings.ocrApiKey?.trim()) ||
@@ -198,27 +213,57 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     onClose();
   };
 
-  const handleOfflineFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const copyTextSafe = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制${label}`, 'success');
+    } catch {
+      showToast('复制失败，请手动长按选择文本', 'error');
+    }
+  };
+
+  const handleHybridBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    const url = URL.createObjectURL(file);
-    setPreviewUrl(url);
+    if (fileList.length === 0) return;
+
+    previewUrls.forEach((u) => URL.revokeObjectURL(u));
+    const urls = fileList.map((f) => URL.createObjectURL(f));
+    setPreviewUrls(urls);
     setThumbExpanded(false);
     setOcrError(null);
-    setOcrSourceLabel('正在运行端侧离线中文 OCR + 坐标排版解析...');
+    setLastCoordText('');
+    setLastRawLlmResponse('');
+    setShowDebugTexts(false);
+    setOcrSourceLabel(`正在运行端侧 ML Kit 提取行级坐标文本...`);
     setOcrStep('scanning');
+
     try {
-      const res = await recognizeHoldingsOffline(file, accounts[0]?.name || '支付宝');
+      const res = await recognizeHoldingsBatchHybrid(
+        fileList,
+        {
+          baseUrl: settings.textLlmBaseUrl || '',
+          apiKey: settings.textLlmApiKey || '',
+          model: settings.textLlmModel || '',
+        },
+        accounts[0]?.name || '支付宝',
+        (msg) => setOcrSourceLabel(msg)
+      );
+      setLastCoordText(res.combinedCoordText);
+      setLastRawLlmResponse(res.rawResponses.join('\n\n---\n\n'));
       setOcrItems(res.items);
       setOcrHint(res.rawHint);
       setOcrStep('review');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '端侧离线 OCR 识别失败，请查看错误提示';
+      if (err instanceof TextLlmParseError) {
+        setLastCoordText(err.coordText);
+        setLastRawLlmResponse(err.rawResponse);
+        setShowDebugTexts(Boolean(err.coordText || err.rawResponse));
+      }
+      const msg = err instanceof Error ? err.message : '识别失败，请查看错误提示';
       setOcrError(msg);
       setOcrStep('upload');
-      showToast('离线识别未完成，请查看错误提示', 'error');
+      showToast('识别未完成，可展开查看坐标文本与原始响应', 'error');
     }
   };
 
@@ -226,9 +271,9 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrls.forEach((u) => URL.revokeObjectURL(u));
     const url = URL.createObjectURL(file);
-    setPreviewUrl(url);
+    setPreviewUrls([url]);
     setThumbExpanded(false);
     setOcrError(null);
     setOcrSourceLabel('正在调用已配置的视觉模型 API 识别...');
@@ -255,34 +300,42 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
 
   const handleParseManualJson = () => {
     try {
-      const parsed = parseOcrJsonResponse(rawJsonInput, accounts[0]?.name || '支付宝');
+      const parsed = cleanAndParseLlmJson(
+        rawJsonInput,
+        accounts[0]?.name || '支付宝',
+        lastCoordText
+      );
       if (parsed.length === 0) {
         showToast('未解析到有效基金 JSON 数组', 'error');
         return;
       }
       setOcrError(null);
       setOcrItems(parsed);
-      const missingCount = parsed.filter((i) => i.profitMissing).length;
+      const fundCount = parsed.filter((i) => i.assetType !== 'cash').length;
+      const cashCount = parsed.filter((i) => i.assetType === 'cash').length;
       setOcrHint(
-        missingCount > 0
-          ? `已从 JSON 解析出 ${parsed.length} 只基金（${missingCount} 只缺持有收益，已高亮提示补填）。`
-          : `已从粘贴 JSON 解析出 ${parsed.length} 只基金并自动匹配市场类型，请核对后批量入库。`
+        `已清洗并解析出 ${fundCount} 只基金${
+          cashCount > 0 ? ` + ${cashCount} 项现金（已默认取消勾选）` : ''
+        }，请核对后批量入库。`
       );
       setOcrStep('review');
-    } catch {
-      showToast('JSON 格式有误，请检查括号与字段名', 'error');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'JSON 格式有误，请检查括号与字段名', 'error');
     }
   };
 
   const handleResetOcr = () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(null);
+    previewUrls.forEach((u) => URL.revokeObjectURL(u));
+    setPreviewUrls([]);
     setThumbExpanded(false);
     setOcrSourceLabel('');
     setOcrStep('upload');
     setOcrItems([]);
     setOcrHint('');
     setOcrError(null);
+    setLastCoordText('');
+    setLastRawLlmResponse('');
+    setShowDebugTexts(false);
   };
 
   const selectedOcrCount = ocrItems.filter((i) => i.selected).length;
@@ -331,7 +384,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 doneLabel={`已入库 ${selectedOcrCount} 只`}
                 disabled={selectedOcrCount === 0}
                 onConfirm={() => {
-                  importOcrItems(ocrItems);
+                  importOcrItems(ocrItems, { overwriteExisting });
                   handleResetOcr();
                   onClose();
                 }}
@@ -623,13 +676,16 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                     <span>{ocrError}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {hasVisionApi && (
+                    {lastCoordText && (
                       <button
                         type="button"
-                        onClick={() => visionFileInputRef.current?.click()}
-                        className="px-3 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold"
+                        onClick={() =>
+                          void copyTextSafe('坐标文本 + Prompt', buildCopyablePromptPackage(lastCoordText))
+                        }
+                        className="px-3 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold flex items-center gap-1"
                       >
-                        改用视觉模型 API 重试
+                        <Copy className="w-3 h-3" />
+                        复制坐标文本 + Prompt
                       </button>
                     )}
                     <button
@@ -641,9 +697,57 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                       }}
                       className="px-3 py-1.5 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
                     >
-                      前往「工具」查看接口设置
+                      前往「工具」配置免费模型 Key
                     </button>
+                    {(lastCoordText || lastRawLlmResponse) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDebugTexts((v) => !v)}
+                        className="px-3 py-1.5 rounded-full bg-white text-[#555550] text-[10.5px] font-bold border border-black/10"
+                      >
+                        {showDebugTexts ? '收起调试文本' : '展开坐标文本 / LLM 原始响应'}
+                      </button>
+                    )}
                   </div>
+
+                  {showDebugTexts && (lastCoordText || lastRawLlmResponse) && (
+                    <div className="space-y-2 pt-1">
+                      {lastCoordText && (
+                        <div className="rounded-xl bg-white p-2 space-y-1">
+                          <div className="flex items-center justify-between text-[9.5px] font-bold text-[#111111]">
+                            <span>ML Kit 行级坐标文本</span>
+                            <button
+                              type="button"
+                              onClick={() => void copyTextSafe('ML Kit 坐标文本', lastCoordText)}
+                              className="text-[#4A2FC7] font-semibold"
+                            >
+                              复制
+                            </button>
+                          </div>
+                          <pre className="text-[9px] text-[#555550] max-h-28 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
+                            {lastCoordText}
+                          </pre>
+                        </div>
+                      )}
+                      {lastRawLlmResponse && (
+                        <div className="rounded-xl bg-white p-2 space-y-1">
+                          <div className="flex items-center justify-between text-[9.5px] font-bold text-[#111111]">
+                            <span>LLM 原始响应</span>
+                            <button
+                              type="button"
+                              onClick={() => void copyTextSafe('LLM 原始响应', lastRawLlmResponse)}
+                              className="text-[#4A2FC7] font-semibold"
+                            >
+                              复制
+                            </button>
+                          </div>
+                          <pre className="text-[9px] text-[#555550] max-h-28 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
+                            {lastRawLlmResponse}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -651,7 +755,8 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
-                onChange={handleOfflineFileUpload}
+                multiple
+                onChange={handleHybridBatchUpload}
                 className="hidden"
               />
               <input
@@ -671,12 +776,15 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   <Cpu className="w-5 h-5" />
                 </div>
                 <div className="text-sm font-bold text-[#111111]">
-                  端侧离线中文识别（免费 · 无需 Key）
+                  选择截图（支持多图）：端侧 OCR + 免费文本模型
                 </div>
                 <div className="text-[11px] text-[#8A8A86] leading-relaxed text-center">
-                  Android 真机内置 ML Kit 离线模型 + 坐标排版解析
+                  不上传原图 · 仅发送行级坐标文本至{' '}
+                  <strong className="text-[#111111]">
+                    {hasTextLlm ? settings.textLlmModel : '免费文本模型（未配 Key 可复制文本）'}
+                  </strong>
                   <br />
-                  严格区分「日收益」与「持有收益」，并校验 A/C/E 类份额
+                  自动合并两屏截图 · 区分 A/C 份额 · 过滤余额宝现金项
                 </div>
               </button>
 
@@ -687,7 +795,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   className="w-full py-2.5 px-3 rounded-full bg-white border border-black/[0.08] text-[#111111] text-[11px] font-semibold flex items-center justify-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-[#5C4406]" />
-                  改用已配置的视觉模型 API 识别（可选）
+                  改用旧版视觉模型 API 识别（可选）
                 </button>
               )}
 
@@ -697,13 +805,13 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 className="w-full py-2 rounded-full bg-white border border-black/[0.06] text-[#8A8A86] text-[11px] font-semibold flex items-center justify-center gap-1.5"
               >
                 <Code2 className="w-3.5 h-3.5" />
-                {showPromptJson ? '收起 Prompt 与 JSON 导入' : '粘贴 JSON 数组导入 / 查看视觉 Prompt'}
+                {showPromptJson ? '收起 Prompt 与 JSON 导入' : '粘贴 JSON 数组导入（自动剥离 <think>）/ 查看 Prompt'}
               </button>
 
               {showPromptJson && (
                 <div className="space-y-2 rounded-[20px] bg-[#F4F4F2] p-3">
                   <div className="text-[10px] font-bold text-[#111111]">
-                    内置 Vision LLM Prompt（`src/services/ocrService.ts`）
+                    内置解析 Prompt（可直接粘贴带 &lt;think&gt; 或 Markdown 围栏的 JSON 输出）
                   </div>
                   <pre className="text-[9.5px] text-[#8A8A86] bg-white rounded-xl p-2.5 max-h-28 overflow-auto whitespace-pre-wrap leading-relaxed">
                     {OCR_EXTRACTION_PROMPT}
@@ -712,7 +820,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                     rows={4}
                     value={rawJsonInput}
                     onChange={(e) => setRawJsonInput(e.target.value)}
-                    placeholder='可直接粘贴 JSON 数组，如: [{"fund_code":"270042","fund_name":"广发纳指100","hold_amount":10000,"hold_profit":800}]'
+                    placeholder='粘贴大模型返回的 JSON 数组（可含 <think>...</think> 或 ```json 围栏）'
                     className="w-full rounded-xl bg-white p-2.5 text-[11px] text-[#111111] tabular focus:outline-none"
                   />
                   <button
@@ -720,7 +828,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                     onClick={handleParseManualJson}
                     className="w-full py-2 rounded-full bg-[#111111] text-[#C7E96E] text-xs font-bold"
                   >
-                    解析 JSON 并进入核对列表
+                    清洗并解析 JSON 进入核对列表
                   </button>
                 </div>
               )}
@@ -730,16 +838,21 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
           {ocrStep === 'scanning' && (
             <div className="py-6 flex flex-col items-center gap-3">
               <div className="relative w-44 h-52 rounded-[24px] overflow-hidden bg-[#F4F4F2] border border-black/5 flex items-center justify-center">
-                {previewUrl ? (
-                  <img src={previewUrl} alt="截图预览" className="w-full h-full object-cover opacity-80" />
+                {previewUrls[0] ? (
+                  <img src={previewUrls[0]} alt="截图预览" className="w-full h-full object-cover opacity-80" />
                 ) : (
                   <ImageIcon className="w-10 h-10 text-[#8A8A86]" />
+                )}
+                {previewUrls.length > 1 && (
+                  <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-[#111111]/80 text-[#C7E96E] text-[10px] font-bold">
+                    共 {previewUrls.length} 张
+                  </span>
                 )}
                 <div className="absolute inset-x-0 top-0 h-full pointer-events-none">
                   <div className="w-full h-1 bg-[#C7E96E] shadow-[0_0_18px_5px_rgba(199,233,110,0.9)] animate-scan" />
                 </div>
               </div>
-              <div className="text-xs font-bold text-[#111111] flex items-center gap-1.5 text-center">
+              <div className="text-xs font-bold text-[#111111] flex items-center gap-1.5 text-center px-3">
                 <ScanLine className="w-4 h-4 animate-pulse shrink-0" />
                 <span>{ocrSourceLabel || '正在识别截图内全部基金并匹配代码...'}</span>
               </div>
@@ -748,32 +861,54 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
 
           {ocrStep === 'review' && (
             <div className="space-y-2.5">
-              {previewUrl && (
+              {previewUrls.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setThumbExpanded((v) => !v)}
-                  className="w-full rounded-[20px] bg-[#F4F4F2] border border-black/[0.06] p-2 flex items-center gap-2.5 text-left"
+                  className="w-full rounded-[20px] bg-[#F4F4F2] border border-black/[0.06] p-2 flex flex-col gap-2 text-left"
                 >
-                  <img
-                    src={previewUrl}
-                    alt="原始持仓截图缩略图"
-                    className={`rounded-xl object-cover shrink-0 border border-black/10 transition-all ${
-                      thumbExpanded ? 'w-full h-auto max-h-72 object-contain bg-white' : 'w-12 h-16'
-                    }`}
-                  />
-                  {!thumbExpanded && (
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-bold text-[#111111] flex items-center gap-1">
-                        <Upload className="w-3 h-3 text-[#8A8A86]" />
-                        对照原图缩略图（点击放大）
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+                    {previewUrls.map((url, i) => (
+                      <img
+                        key={url}
+                        src={url}
+                        alt={`原始持仓截图 ${i + 1}`}
+                        className={`rounded-xl object-cover shrink-0 border border-black/10 transition-all ${
+                          thumbExpanded ? 'w-56 h-auto max-h-72 object-contain bg-white' : 'w-12 h-16'
+                        }`}
+                      />
+                    ))}
+                    {!thumbExpanded && (
+                      <div className="min-w-0 flex-1 pl-1">
+                        <div className="text-[11px] font-bold text-[#111111] flex items-center gap-1">
+                          <Upload className="w-3 h-3 text-[#8A8A86]" />
+                          对照 {previewUrls.length} 张原图（点击放大）
+                        </div>
+                        <div className="text-[10px] text-[#8A8A86] mt-0.5 leading-snug">
+                          标黄项需重点核对；现金/货币项已默认取消勾选
+                        </div>
                       </div>
-                      <div className="text-[10px] text-[#8A8A86] mt-0.5 leading-snug">
-                        标黄项表示置信度偏低、缺代码/金额或未识别到累计持有收益，请核对后入库
-                      </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </button>
               )}
+
+              <label className="rounded-[16px] bg-white border border-black/[0.07] px-3 py-2 flex items-center justify-between gap-2 cursor-pointer">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold text-[#111111]">
+                    覆盖更新已有持仓（按代码+账户合并）
+                  </div>
+                  <div className="text-[9.5px] text-[#8A8A86]">
+                    防止重复导入叠加份额；A 类与 C 类独立共存不互相覆盖
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={overwriteExisting}
+                  onChange={(e) => setOverwriteExisting(e.target.checked)}
+                  className="w-4 h-4 accent-[#111111] shrink-0"
+                />
+              </label>
 
               <div className="rounded-[16px] bg-[#FCE89C] text-[#5C4406] px-3 py-2 text-[11px] leading-relaxed">
                 {ocrHint}
@@ -815,12 +950,18 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                         )}
                         <span className="truncate">{it.fundName}</span>
                       </button>
-                      <span
-                        className="shrink-0 text-[9.5px] px-2 py-0.5 rounded-full font-bold"
-                        style={{ backgroundColor: mt.softBg, color: mt.inkColor }}
-                      >
-                        {mt.shortLabel}
-                      </span>
+                      {it.assetType === 'cash' ? (
+                        <span className="shrink-0 text-[9.5px] px-2 py-0.5 rounded-full font-bold bg-[#ECECE9] text-[#555550]">
+                          现金/货币
+                        </span>
+                      ) : (
+                        <span
+                          className="shrink-0 text-[9.5px] px-2 py-0.5 rounded-full font-bold"
+                          style={{ backgroundColor: mt.softBg, color: mt.inkColor }}
+                        >
+                          {mt.shortLabel}
+                        </span>
+                      )}
                     </div>
 
                     {(needsAttention || it.confidence > 0) && (

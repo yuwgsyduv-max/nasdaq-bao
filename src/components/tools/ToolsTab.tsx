@@ -18,6 +18,7 @@ import {
   FileSpreadsheet,
   Clock,
   ArrowLeftRight,
+  Wifi,
 } from 'lucide-react';
 import { useFundStore } from '../../store/useFundStore';
 import { FUND_PRESETS } from '../../utils/fundCatalog';
@@ -34,6 +35,11 @@ import {
   formatPercent,
   getTrendStyle,
 } from '../../utils/format';
+import {
+  TEXT_LLM_PRESETS,
+  testTextLlmConnectivity,
+  type TextLlmPresetId,
+} from '../../services/ocrTextLlmService';
 import { isPlanDueToday } from '../common/BottomNav';
 import { BottomDrawer } from '../common/Modal';
 import { ObsidianToggle, TactileStepper } from '../common/TactileUI';
@@ -69,6 +75,8 @@ export const ToolsTab: React.FC = () => {
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearAlsoSettings, setClearAlsoSettings] = useState(false);
+  const [llmTesting, setLlmTesting] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [newPlanCode, setNewPlanCode] = useState(FUND_PRESETS[0].code);
   const [newPlanAccount, setNewPlanAccount] = useState(accounts[0]?.id || 'alipay');
   const [newPlanFreq, setNewPlanFreq] = useState<PlanFrequency>('weekly');
@@ -598,32 +606,118 @@ export const ToolsTab: React.FC = () => {
 
           <div className="rounded-[22px] bg-[#F4F4F2] p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-bold text-[#111111]">
-                视觉识别接口（截图导入）
-              </span>
-              <div className="inline-flex rounded-full bg-[#ECECE9] p-0.5 text-[10px] font-bold">
-                {(
-                  [
-                    { id: 'openai', label: 'OpenAI兼容' },
-                    { id: 'gemini', label: 'Gemini' },
-                  ] as const
-                ).map((p) => {
-                  const active = (settings.ocrProvider || 'openai') === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => updateSettings({ ocrProvider: p.id })}
-                      className={`px-2.5 py-0.5 rounded-full transition-colors ${
-                        active ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  );
-                })}
+              <div>
+                <span className="text-[11px] font-bold text-[#111111] block">
+                  免费纯文本模型解析配置
+                </span>
+                <span className="text-[9.5px] text-[#8A8A86]">
+                  仅上传 ML Kit 提取的坐标文本，不上传任何图片
+                </span>
               </div>
+              <button
+                type="button"
+                disabled={llmTesting}
+                onClick={async () => {
+                  setLlmTesting(true);
+                  setLlmTestResult(null);
+                  try {
+                    const res = await testTextLlmConnectivity({
+                      baseUrl: settings.textLlmBaseUrl || '',
+                      apiKey: settings.textLlmApiKey || '',
+                      model: settings.textLlmModel || '',
+                    });
+                    setLlmTestResult({
+                      ok: true,
+                      msg: `连通成功 (${res.latencyMs}ms) · 回复: ${res.reply}`,
+                    });
+                  } catch (err) {
+                    setLlmTestResult({
+                      ok: false,
+                      msg: err instanceof Error ? err.message : '测试失败',
+                    });
+                  } finally {
+                    setLlmTesting(false);
+                  }
+                }}
+                className="shrink-0 px-2.5 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10px] font-bold flex items-center gap-1 disabled:opacity-50"
+              >
+                <Wifi className="w-3 h-3" />
+                {llmTesting ? '测试中...' : '测试连通性'}
+              </button>
             </div>
+
+            {/* One-click free presets */}
+            <div className="grid grid-cols-3 gap-1.5">
+              {TEXT_LLM_PRESETS.map((preset) => {
+                const active = (settings.textLlmPreset || 'zhipu') === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setLlmTestResult(null);
+                      const patch: {
+                        textLlmPreset: TextLlmPresetId;
+                        textLlmBaseUrl?: string;
+                        textLlmModel?: string;
+                      } = { textLlmPreset: preset.id };
+                      if (preset.id !== 'custom') {
+                        patch.textLlmBaseUrl = preset.baseUrl;
+                        patch.textLlmModel = preset.defaultModel;
+                      }
+                      updateSettings(patch);
+                    }}
+                    className={`rounded-[14px] py-2 px-2 text-center transition-colors border ${
+                      active
+                        ? 'bg-[#111111] text-white border-[#111111]'
+                        : 'bg-white text-[#111111] border-black/[0.05]'
+                    }`}
+                  >
+                    <div className="text-[10.5px] font-bold leading-tight">
+                      {preset.label}
+                      {preset.badge && (
+                        <span
+                          className={`ml-1 text-[8.5px] px-1 py-[0.5px] rounded-full ${
+                            active ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#EAF6C9] text-[#1D3B0A]'
+                          }`}
+                        >
+                          {preset.badge}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Quick model switcher for active preset */}
+            {(() => {
+              const activePreset = TEXT_LLM_PRESETS.find(
+                (p) => p.id === (settings.textLlmPreset || 'zhipu')
+              );
+              if (!activePreset || !activePreset.altModels?.length) return null;
+              const allModels = [activePreset.defaultModel, ...activePreset.altModels];
+              return (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[9.5px] text-[#8A8A86]">快捷模型：</span>
+                  {allModels.map((m) => {
+                    const selected = (settings.textLlmModel || activePreset.defaultModel) === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => updateSettings({ textLlmModel: m })}
+                        className={`px-2 py-0.5 rounded-full text-[9.5px] font-mono font-semibold ${
+                          selected ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-white text-[#555550]'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
             <label className="rounded-[14px] bg-white px-3 py-2 block">
               <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
@@ -631,13 +725,9 @@ export const ToolsTab: React.FC = () => {
               </span>
               <input
                 type="url"
-                value={settings.ocrApiBaseUrl || ''}
-                onChange={(e) => updateSettings({ ocrApiBaseUrl: e.target.value })}
-                placeholder={
-                  (settings.ocrProvider || 'openai') === 'gemini'
-                    ? 'https://generativelanguage.googleapis.com/v1beta'
-                    : 'https://api.openai.com/v1'
-                }
+                value={settings.textLlmBaseUrl || ''}
+                onChange={(e) => updateSettings({ textLlmBaseUrl: e.target.value })}
+                placeholder="https://open.bigmodel.cn/api/paas/v4"
                 className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
               />
             </label>
@@ -649,9 +739,9 @@ export const ToolsTab: React.FC = () => {
                 </span>
                 <input
                   type="password"
-                  value={settings.ocrApiKey || ''}
-                  onChange={(e) => updateSettings({ ocrApiKey: e.target.value })}
-                  placeholder="sk-..."
+                  value={settings.textLlmApiKey || ''}
+                  onChange={(e) => updateSettings({ textLlmApiKey: e.target.value })}
+                  placeholder="粘贴你的免费 Key"
                   autoComplete="off"
                   className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
                 />
@@ -663,20 +753,28 @@ export const ToolsTab: React.FC = () => {
                 </span>
                 <input
                   type="text"
-                  value={settings.ocrModel || ''}
-                  onChange={(e) => updateSettings({ ocrModel: e.target.value })}
-                  placeholder={
-                    (settings.ocrProvider || 'openai') === 'gemini'
-                      ? 'gemini-2.0-flash'
-                      : 'gpt-4o-mini'
-                  }
+                  value={settings.textLlmModel || ''}
+                  onChange={(e) => updateSettings({ textLlmModel: e.target.value })}
+                  placeholder="glm-4.5-flash"
                   className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
                 />
               </label>
             </div>
 
+            {llmTestResult && (
+              <div
+                className={`rounded-[12px] px-3 py-2 text-[10.5px] font-semibold leading-snug ${
+                  llmTestResult.ok
+                    ? 'bg-[#EAF6C9] text-[#1D3B0A]'
+                    : 'bg-[#FCE8E8] text-[#9E2A2B]'
+                }`}
+              >
+                {llmTestResult.msg}
+              </div>
+            )}
+
             <div className="text-[9.5px] text-[#8A8A86] leading-snug">
-              仅保存在本机 LocalStorage；真机 APK 走原生 HTTPS 直连，兼容 OpenAI / 硅基流动 / 通义 Qwen-VL / Gemini 视觉模型。
+              仅保存在本机 LocalStorage；真机 APK 走原生 HTTPS 直连（temperature=0，超时 25 秒）。未填 Key 时也可在导入弹窗一键复制坐标文本 + Prompt 手动粘贴 JSON。
             </div>
           </div>
 

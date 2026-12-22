@@ -138,7 +138,7 @@ interface FundStoreState {
   deleteTransaction: (txId: string) => void;
 
   // OCR Batch Import
-  importOcrItems: (items: OcrParsedItem[]) => number;
+  importOcrItems: (items: OcrParsedItem[], options?: { overwriteExisting?: boolean }) => number;
 
   // Plans
   addPlan: (params: {
@@ -183,6 +183,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   colorScheme: 'cn',
   hideAmount: false,
   ocrProvider: 'openai',
+  textLlmPreset: 'zhipu',
+  textLlmBaseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+  textLlmModel: 'glm-4.5-flash',
+  textLlmApiKey: '',
 };
 
 function ensureHoldingFields(h: Partial<Holding> & Pick<Holding, 'id' | 'fundCode' | 'fundName' | 'accountId'>): Holding {
@@ -911,7 +915,8 @@ export const useFundStore = create<FundStoreState>()(
         get().showToast('已移除流水记录', 'info');
       },
 
-      importOcrItems: (items) => {
+      importOcrItems: (items, options) => {
+        const overwriteExisting = options?.overwriteExisting ?? true;
         const selected = items.filter((it) => it.selected && it.marketValue > 0);
         if (selected.length === 0) return 0;
         const today = formatDateISO(new Date());
@@ -921,25 +926,31 @@ export const useFundStore = create<FundStoreState>()(
           const preset = FUND_PRESETS.find((f) => f.code === item.fundCode);
           const marketType = item.marketType || preset?.marketType || inferMarketType(item.fundName, item.fundCode);
           const benchmarkId = preset?.benchmarkId || inferBenchmarkId(item.fundName, marketType);
-          const refNav = preset?.referenceNav ?? 1.5;
+          const refNav = preset?.referenceNav && preset.referenceNav > 0 ? preset.referenceNav : 1;
           const navDate = preset?.navDate || getLatestWeekdayISO();
           const costBasis = Math.max(0.01, roundTo(item.marketValue - item.holdingProfit, 2));
           const shares = roundTo(item.marketValue / refNav, 4);
           const avgCost = shares > 0 ? roundTo(costBasis / shares, 4) : refNav;
           const code = item.fundCode || `CUSTOM-${Math.floor(Math.random() * 9000 + 1000)}`;
+          const normName = item.fundName.replace(/\s+/g, '').toUpperCase();
 
-          const existing = get().holdings.find(
-            (h) => h.fundCode === code && h.accountId === account.id
-          );
+          const existing = overwriteExisting
+            ? get().holdings.find(
+                (h) =>
+                  h.accountId === account.id &&
+                  ((/^\d{6}$/.test(item.fundCode) && h.fundCode === item.fundCode) ||
+                    h.fundName.replace(/\s+/g, '').toUpperCase() === normName)
+              )
+            : undefined;
           if (existing) {
             get().modifyHolding({
               holdingId: existing.id,
               shares,
               avgCost,
-              latestNav: refNav,
-              yesterdayNav: refNav,
+              latestNav: existing.latestNav > 0 ? existing.latestNav : refNav,
+              yesterdayNav: existing.yesterdayNav > 0 ? existing.yesterdayNav : refNav,
               marketType,
-              navDate,
+              navDate: existing.navDate || navDate,
             });
           } else {
             const newId = `h-ocr-${code}-${account.id}-${Date.now()}`;

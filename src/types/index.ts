@@ -212,6 +212,10 @@ export interface AppSettings {
   ocrApiBaseUrl?: string;
   ocrApiKey?: string;
   ocrModel?: string;
+  textLlmPreset?: 'zhipu' | 'siliconflow' | 'custom';
+  textLlmBaseUrl?: string;
+  textLlmApiKey?: string;
+  textLlmModel?: string;
 }
 
 export interface HoldingMetrics {
@@ -282,6 +286,8 @@ export interface OcrParsedItem {
   profitMissing?: boolean;
   dailyProfitHint?: number | null;
   totalProfitHint?: number | null;
+  holdProfitRate?: number | string | null;
+  assetType?: 'fund' | 'cash';
   confidence: number;
 }
 
