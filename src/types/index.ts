@@ -172,7 +172,7 @@ export interface MarketSnapshot {
   usdCnhChangePct: number;
   indices: CoreIndexQuote[];
   lastUpdated: string;
-  dataSource: 'eastmoney' | 'tencent+sina' | 'partial' | 'error' | 'manual' | 'mock' | 'api';
+  dataSource: 'eastmoney' | 'tencent+sina' | 'partial' | 'error' | 'manual' | 'empty' | 'api';
   errorMessage?: string;
   debugLogs?: MarketDebugLog[];
 }
@@ -205,6 +205,10 @@ export interface AppSettings {
   colorScheme: ColorScheme;
   hideAmount: boolean;
   ocrApiEndpoint?: string;
+  ocrProvider?: 'openai' | 'gemini';
+  ocrApiBaseUrl?: string;
+  ocrApiKey?: string;
+  ocrModel?: string;
 }
 
 export interface HoldingMetrics {
@@ -258,7 +262,8 @@ export interface OcrRawFundItem {
   fund_code: string;
   fund_name: string;
   hold_amount: number;
-  hold_profit: number;
+  hold_profit: number | null;
+  daily_profit?: number | null;
 }
 
 export interface OcrParsedItem {
@@ -270,6 +275,8 @@ export interface OcrParsedItem {
   accountName: string;
   marketValue: number;
   holdingProfit: number;
+  profitMissing?: boolean;
+  dailyProfitHint?: number | null;
   confidence: number;
 }
 

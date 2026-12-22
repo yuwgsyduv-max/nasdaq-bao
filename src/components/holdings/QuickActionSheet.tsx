@@ -7,20 +7,23 @@ import {
   Search,
   Check,
   Upload,
-  Sparkles,
   CheckSquare,
   Square,
   Image as ImageIcon,
   Code2,
+  AlertTriangle,
+  Cpu,
+  Sparkles,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
 import { useFundStore } from '../../store/useFundStore';
-import { FUND_PRESETS } from '../../utils/demoData';
+import { FUND_PRESETS } from '../../utils/fundCatalog';
 import { calculateBuyOrder, calculateSellOrder, formatDateISO } from '../../utils/finance';
 import {
   OCR_EXTRACTION_PROMPT,
   parseOcrJsonResponse,
+  recognizeHoldingsOffline,
   recognizeHoldingsScreenshot,
 } from '../../services/ocrService';
 import { getExpectedConfirmDate, inferMarketType, MARKET_META } from '../../utils/marketRules';
@@ -47,7 +50,8 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const holdings = useFundStore((s) => s.holdings);
   const watchlist = useFundStore((s) => s.watchlist);
   const activeAccountId = useFundStore((s) => s.activeAccountId);
-  const ocrApiEndpoint = useFundStore((s) => s.settings.ocrApiEndpoint);
+  const settings = useFundStore((s) => s.settings);
+  const setActiveTab = useFundStore((s) => s.setActiveTab);
 
   const addHoldingOrBuy = useFundStore((s) => s.addHoldingOrBuy);
   const sellHolding = useFundStore((s) => s.sellHolding);
@@ -76,12 +80,21 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
 
   // OCR state
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const visionFileInputRef = useRef<HTMLInputElement>(null);
   const [ocrStep, setOcrStep] = useState<'upload' | 'scanning' | 'review'>('upload');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [thumbExpanded, setThumbExpanded] = useState(false);
+  const [ocrSourceLabel, setOcrSourceLabel] = useState('');
   const [ocrHint, setOcrHint] = useState('');
+  const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrItems, setOcrItems] = useState<OcrParsedItem[]>([]);
   const [showPromptJson, setShowPromptJson] = useState(false);
   const [rawJsonInput, setRawJsonInput] = useState('');
+
+  const hasVisionApi = Boolean(
+    (settings.ocrApiBaseUrl?.trim() && settings.ocrApiKey?.trim()) ||
+      settings.ocrApiEndpoint?.trim()
+  );
 
   React.useEffect(() => {
     if (!open) return;
@@ -185,32 +198,59 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     onClose();
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOfflineFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
     const url = URL.createObjectURL(file);
     setPreviewUrl(url);
+    setThumbExpanded(false);
+    setOcrError(null);
+    setOcrSourceLabel('正在运行端侧离线中文 OCR + 坐标排版解析...');
     setOcrStep('scanning');
-    const res = await recognizeHoldingsScreenshot(file, {
-      apiEndpoint: ocrApiEndpoint,
-      defaultAccountName: accounts[0]?.name || '支付宝',
-    });
-    setOcrItems(res.items);
-    setOcrHint(res.rawHint);
-    setOcrStep('review');
+    try {
+      const res = await recognizeHoldingsOffline(file, accounts[0]?.name || '支付宝');
+      setOcrItems(res.items);
+      setOcrHint(res.rawHint);
+      setOcrStep('review');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '端侧离线 OCR 识别失败，请查看错误提示';
+      setOcrError(msg);
+      setOcrStep('upload');
+      showToast('离线识别未完成，请查看错误提示', 'error');
+    }
   };
 
-  const handleDemoOcr = async () => {
-    setPreviewUrl(null);
+  const handleVisionFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    setThumbExpanded(false);
+    setOcrError(null);
+    setOcrSourceLabel('正在调用已配置的视觉模型 API 识别...');
     setOcrStep('scanning');
-    const fakeFile = new File(['demo'], '多资产基金持仓截图.png', { type: 'image/png' });
-    const res = await recognizeHoldingsScreenshot(fakeFile, {
-      apiEndpoint: ocrApiEndpoint,
-      defaultAccountName: '支付宝',
-    });
-    setOcrItems(res.items);
-    setOcrHint(res.rawHint);
-    setOcrStep('review');
+    try {
+      const res = await recognizeHoldingsScreenshot(file, {
+        apiEndpoint: settings.ocrApiEndpoint,
+        provider: settings.ocrProvider,
+        apiBaseUrl: settings.ocrApiBaseUrl,
+        apiKey: settings.ocrApiKey,
+        model: settings.ocrModel,
+        defaultAccountName: accounts[0]?.name || '支付宝',
+      });
+      setOcrItems(res.items);
+      setOcrHint(res.rawHint);
+      setOcrStep('review');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '视觉识别失败，请检查接口配置后重试';
+      setOcrError(msg);
+      setOcrStep('upload');
+      showToast('截图识别未完成，请查看错误提示', 'error');
+    }
   };
 
   const handleParseManualJson = () => {
@@ -220,8 +260,14 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
         showToast('未解析到有效基金 JSON 数组', 'error');
         return;
       }
+      setOcrError(null);
       setOcrItems(parsed);
-      setOcrHint(`已从粘贴 JSON 解析出 ${parsed.length} 只基金并自动匹配市场类型，请核对后批量入库。`);
+      const missingCount = parsed.filter((i) => i.profitMissing).length;
+      setOcrHint(
+        missingCount > 0
+          ? `已从 JSON 解析出 ${parsed.length} 只基金（${missingCount} 只缺持有收益，已高亮提示补填）。`
+          : `已从粘贴 JSON 解析出 ${parsed.length} 只基金并自动匹配市场类型，请核对后批量入库。`
+      );
       setOcrStep('review');
     } catch {
       showToast('JSON 格式有误，请检查括号与字段名', 'error');
@@ -231,9 +277,12 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const handleResetOcr = () => {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(null);
+    setThumbExpanded(false);
+    setOcrSourceLabel('');
     setOcrStep('upload');
     setOcrItems([]);
     setOcrHint('');
+    setOcrError(null);
   };
 
   const selectedOcrCount = ocrItems.filter((i) => i.selected).length;
@@ -567,35 +616,80 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
         <div className="space-y-3 pb-1">
           {ocrStep === 'upload' && (
             <>
+              {ocrError && (
+                <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 p-3 space-y-2">
+                  <div className="flex items-start gap-2 text-[11px] font-semibold text-[#9E2A2B] leading-snug">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{ocrError}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {hasVisionApi && (
+                      <button
+                        type="button"
+                        onClick={() => visionFileInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold"
+                      >
+                        改用视觉模型 API 重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleResetOcr();
+                        onClose();
+                        setActiveTab('tools');
+                      }}
+                      className="px-3 py-1.5 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
+                    >
+                      前往「工具」查看接口设置
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
-                onChange={handleFileUpload}
+                onChange={handleOfflineFileUpload}
                 className="hidden"
               />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full py-7 px-4 rounded-[24px] bg-[#F4F4F2] border-2 border-dashed border-[#111111]/15 hover:border-[#111111]/35 transition flex flex-col items-center gap-2"
-              >
-                <div className="w-12 h-12 rounded-full bg-[#111111] text-[#C7E96E] flex items-center justify-center">
-                  <Upload className="w-5 h-5" />
-                </div>
-                <div className="text-sm font-bold text-[#111111]">上传持仓截图（识别全部基金）</div>
-                <div className="text-[11px] text-[#8A8A86]">
-                  输出 JSON 数组：fund_code · fund_name · hold_amount · hold_profit
-                </div>
-              </button>
+              <input
+                ref={visionFileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleVisionFileUpload}
+                className="hidden"
+              />
 
               <button
                 type="button"
-                onClick={handleDemoOcr}
-                className="w-full py-2.5 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1.5"
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full py-6 px-4 rounded-[24px] bg-[#F4F4F2] border-2 border-dashed border-[#111111]/15 hover:border-[#111111]/35 transition flex flex-col items-center gap-2"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                一键模拟识别 5 只跨市场基金截图
+                <div className="w-12 h-12 rounded-full bg-[#111111] text-[#C7E96E] flex items-center justify-center">
+                  <Cpu className="w-5 h-5" />
+                </div>
+                <div className="text-sm font-bold text-[#111111]">
+                  端侧离线中文识别（免费 · 无需 Key）
+                </div>
+                <div className="text-[11px] text-[#8A8A86] leading-relaxed text-center">
+                  Android 真机内置 ML Kit 离线模型 + 坐标排版解析
+                  <br />
+                  严格区分「日收益」与「持有收益」，并校验 A/C/E 类份额
+                </div>
               </button>
+
+              {hasVisionApi && (
+                <button
+                  type="button"
+                  onClick={() => visionFileInputRef.current?.click()}
+                  className="w-full py-2.5 px-3 rounded-full bg-white border border-black/[0.08] text-[#111111] text-[11px] font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#5C4406]" />
+                  改用已配置的视觉模型 API 识别（可选）
+                </button>
+              )}
 
               <button
                 type="button"
@@ -603,7 +697,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 className="w-full py-2 rounded-full bg-white border border-black/[0.06] text-[#8A8A86] text-[11px] font-semibold flex items-center justify-center gap-1.5"
               >
                 <Code2 className="w-3.5 h-3.5" />
-                {showPromptJson ? '收起 Prompt 与 JSON 导入' : '查看识别 Prompt / 直接粘贴 JSON 数组'}
+                {showPromptJson ? '收起 Prompt 与 JSON 导入' : '粘贴 JSON 数组导入 / 查看视觉 Prompt'}
               </button>
 
               {showPromptJson && (
@@ -645,30 +739,66 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   <div className="w-full h-1 bg-[#C7E96E] shadow-[0_0_18px_5px_rgba(199,233,110,0.9)] animate-scan" />
                 </div>
               </div>
-              <div className="text-xs font-bold text-[#111111] flex items-center gap-1.5">
-                <ScanLine className="w-4 h-4 animate-pulse" />
-                正在提取截图内全部基金并匹配类型...
+              <div className="text-xs font-bold text-[#111111] flex items-center gap-1.5 text-center">
+                <ScanLine className="w-4 h-4 animate-pulse shrink-0" />
+                <span>{ocrSourceLabel || '正在识别截图内全部基金并匹配代码...'}</span>
               </div>
             </div>
           )}
 
           {ocrStep === 'review' && (
             <div className="space-y-2.5">
+              {previewUrl && (
+                <button
+                  type="button"
+                  onClick={() => setThumbExpanded((v) => !v)}
+                  className="w-full rounded-[20px] bg-[#F4F4F2] border border-black/[0.06] p-2 flex items-center gap-2.5 text-left"
+                >
+                  <img
+                    src={previewUrl}
+                    alt="原始持仓截图缩略图"
+                    className={`rounded-xl object-cover shrink-0 border border-black/10 transition-all ${
+                      thumbExpanded ? 'w-full h-auto max-h-72 object-contain bg-white' : 'w-12 h-16'
+                    }`}
+                  />
+                  {!thumbExpanded && (
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-bold text-[#111111] flex items-center gap-1">
+                        <Upload className="w-3 h-3 text-[#8A8A86]" />
+                        对照原图缩略图（点击放大）
+                      </div>
+                      <div className="text-[10px] text-[#8A8A86] mt-0.5 leading-snug">
+                        标黄项表示置信度偏低、缺代码/金额或未识别到累计持有收益，请核对后入库
+                      </div>
+                    </div>
+                  )}
+                </button>
+              )}
+
               <div className="rounded-[16px] bg-[#FCE89C] text-[#5C4406] px-3 py-2 text-[11px] leading-relaxed">
                 {ocrHint}
               </div>
+
               {ocrItems.map((it) => {
                 const mt = MARKET_META[it.marketType];
+                const isLowConf = it.confidence < 0.78;
+                const isCodeMissing = !it.fundCode.trim();
+                const isAmountMissing = it.marketValue <= 0;
+                const needsAttention =
+                  isLowConf || isCodeMissing || isAmountMissing || Boolean(it.profitMissing);
+
                 return (
                   <div
                     key={it.id}
                     className={`rounded-[20px] p-3 border transition ${
-                      it.selected
-                        ? 'bg-[#FFFFFF] border-[#111111]/15'
-                        : 'bg-[#F4F4F2] border-transparent opacity-60'
+                      !it.selected
+                        ? 'bg-[#F4F4F2] border-transparent opacity-60'
+                        : needsAttention
+                          ? 'bg-[#FFFBEF] border-[#E0A82E]/60'
+                          : 'bg-[#FFFFFF] border-[#111111]/15'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
                       <button
                         type="button"
                         onClick={() =>
@@ -693,10 +823,39 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                       </span>
                     </div>
 
+                    {(needsAttention || it.confidence > 0) && (
+                      <div className="flex flex-wrap items-center gap-1 mb-2">
+                        <span
+                          className={`text-[9.5px] px-1.5 py-0.5 rounded-full font-semibold tabular ${
+                            isLowConf
+                              ? 'bg-[#FCE89C] text-[#5C4406]'
+                              : 'bg-[#ECECE9] text-[#8A8A86]'
+                          }`}
+                        >
+                          置信 {Math.round(it.confidence * 100)}%
+                        </span>
+                        {isCodeMissing && (
+                          <span className="text-[9.5px] px-1.5 py-0.5 rounded-full font-semibold bg-[#FCE89C] text-[#5C4406]">
+                            缺代码
+                          </span>
+                        )}
+                        {isAmountMissing && (
+                          <span className="text-[9.5px] px-1.5 py-0.5 rounded-full font-semibold bg-[#FCE89C] text-[#5C4406]">
+                            缺金额
+                          </span>
+                        )}
+                        {it.profitMissing && (
+                          <span className="text-[9.5px] px-1.5 py-0.5 rounded-full font-semibold bg-[#FCE89C] text-[#5C4406]">
+                            补填持有收益
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-3 gap-1.5 text-[11px] mb-1.5">
                       <input
                         value={it.fundCode}
-                        placeholder="基金代码"
+                        placeholder="补填代码"
                         onChange={(e) => {
                           const code = e.target.value;
                           const nextMt = inferMarketType(it.fundName, code);
@@ -706,7 +865,11 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                             )
                           );
                         }}
-                        className="px-2 py-1.5 rounded-xl bg-[#F4F4F2] text-[#111111] tabular font-semibold"
+                        className={`px-2 py-1.5 rounded-xl text-[#111111] tabular font-semibold border ${
+                          isCodeMissing
+                            ? 'bg-[#FCE89C]/75 border-[#D49A18]/60 placeholder:text-[#5C4406]/70'
+                            : 'bg-[#F4F4F2] border-transparent'
+                        }`}
                       />
                       <select
                         value={it.marketType}
@@ -737,8 +900,20 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                     </div>
 
                     <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                      <label className="flex items-center gap-1 bg-[#F4F4F2] rounded-xl px-2 py-1">
-                        <span className="text-[10px] text-[#8A8A86] shrink-0">金额</span>
+                      <label
+                        className={`flex items-center gap-1 rounded-xl px-2 py-1 border ${
+                          isAmountMissing
+                            ? 'bg-[#FCE89C]/75 border-[#D49A18]/60'
+                            : 'bg-[#F4F4F2] border-transparent'
+                        }`}
+                      >
+                        <span
+                          className={`text-[10px] shrink-0 ${
+                            isAmountMissing ? 'text-[#5C4406] font-semibold' : 'text-[#8A8A86]'
+                          }`}
+                        >
+                          金额
+                        </span>
                         <input
                           type="number"
                           step="0.01"
@@ -753,8 +928,20 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                           className="w-full bg-transparent text-[#111111] font-bold tabular text-right focus:outline-none"
                         />
                       </label>
-                      <label className="flex items-center gap-1 bg-[#F4F4F2] rounded-xl px-2 py-1">
-                        <span className="text-[10px] text-[#8A8A86] shrink-0">收益</span>
+                      <label
+                        className={`flex items-center gap-1 rounded-xl px-2 py-1 border ${
+                          it.profitMissing
+                            ? 'bg-[#FCE89C]/75 border-[#D49A18]/60'
+                            : 'bg-[#F4F4F2] border-transparent'
+                        }`}
+                      >
+                        <span
+                          className={`text-[10px] shrink-0 font-semibold ${
+                            it.profitMissing ? 'text-[#5C4406]' : 'text-[#8A8A86]'
+                          }`}
+                        >
+                          {it.profitMissing ? '补填收益' : '持有收益'}
+                        </span>
                         <input
                           type="number"
                           step="0.01"
@@ -762,7 +949,13 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                           onChange={(e) =>
                             setOcrItems((prev) =>
                               prev.map((p) =>
-                                p.id === it.id ? { ...p, holdingProfit: parseFloat(e.target.value) || 0 } : p
+                                p.id === it.id
+                                  ? {
+                                      ...p,
+                                      holdingProfit: parseFloat(e.target.value) || 0,
+                                      profitMissing: false,
+                                    }
+                                  : p
                               )
                             )
                           }
@@ -770,6 +963,24 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                         />
                       </label>
                     </div>
+
+                    {it.profitMissing && (
+                      <div className="mt-1.5 text-[10px] font-semibold text-[#8C5B00] bg-[#FCE89C]/45 rounded-lg px-2 py-1">
+                        截图未展示累计「持有收益」，请手动补填（勿误填日收益
+                        {it.dailyProfitHint !== null && it.dailyProfitHint !== undefined
+                          ? `：参考日收益 ${it.dailyProfitHint >= 0 ? '+' : ''}${it.dailyProfitHint.toFixed(2)}`
+                          : ''}
+                        ）
+                      </div>
+                    )}
+                    {!it.profitMissing &&
+                      it.dailyProfitHint !== null &&
+                      it.dailyProfitHint !== undefined && (
+                        <div className="mt-1 text-[9.5px] text-[#8A8A86] tabular">
+                          参考昨日/日收益：{it.dailyProfitHint >= 0 ? '+' : ''}
+                          {it.dailyProfitHint.toFixed(2)}（未计入持有收益）
+                        </div>
+                      )}
                   </div>
                 );
               })}

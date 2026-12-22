@@ -27,10 +27,9 @@ import {
   roundTo,
 } from '../utils/finance';
 import {
-  createDemoDataset,
-  DEFAULT_WATCHLIST,
+  DEFAULT_ACCOUNTS,
   FUND_PRESETS,
-} from '../utils/demoData';
+} from '../utils/fundCatalog';
 import {
   fetchLatestMarketSnapshot,
   fetchOfficialFundNav,
@@ -160,18 +159,37 @@ interface FundStoreState {
   // Backup & Reset
   buildExportPayload: () => ExportPayload;
   importBackupPayload: (payload: ExportPayload) => boolean;
-  resetDemoData: () => void;
-  clearAllData: () => void;
+  clearAllData: (options?: { resetSettings?: boolean }) => void;
 }
 
 const ACCOUNT_COLORS = ['#1677FF', '#FF6B00', '#07C160', '#7C3AED', '#E11D48', '#0891B2'];
-const initialDemo = createDemoDataset();
+
+const EMPTY_MARKET: MarketSnapshot = {
+  ndxPrice: 0,
+  ndxAllTimeHigh: 0,
+  ndxChangePct: 0,
+  ndxFuturesChangePct: 0,
+  usdCnhPrice: 0,
+  usdCnhChangePct: 0,
+  indices: [],
+  lastUpdated: '--:--',
+  dataSource: 'empty',
+  errorMessage: undefined,
+  debugLogs: [],
+};
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'light',
+  colorScheme: 'cn',
+  hideAmount: false,
+  ocrProvider: 'openai',
+};
 
 function ensureHoldingFields(h: Partial<Holding> & Pick<Holding, 'id' | 'fundCode' | 'fundName' | 'accountId'>): Holding {
   const preset = FUND_PRESETS.find((f) => f.code === h.fundCode);
   const marketType = h.marketType || preset?.marketType || inferMarketType(h.fundName, h.fundCode);
   const benchmarkId = h.benchmarkId || preset?.benchmarkId || inferBenchmarkId(h.fundName, marketType);
-  const fallbackNavDate = preset?.navDate || getLatestWeekdayISO();
+  const fallbackNavDate = h.navDate || getLatestWeekdayISO();
   return {
     id: h.id,
     fundCode: h.fundCode,
@@ -183,33 +201,31 @@ function ensureHoldingFields(h: Partial<Holding> & Pick<Holding, 'id' | 'fundCod
     costBasis: h.costBasis ?? 0,
     avgCost: h.avgCost ?? 0,
     realizedProfit: h.realizedProfit ?? 0,
-    yesterdayNav: h.yesterdayNav ?? preset?.referenceNav ?? 1,
-    latestNav: h.latestNav ?? preset?.referenceNav ?? 1,
-    navDate: h.navDate || fallbackNavDate,
-    navStatus: h.navStatus || 'estimated',
+    yesterdayNav: h.yesterdayNav ?? 0,
+    latestNav: h.latestNav ?? 0,
+    navDate: fallbackNavDate,
+    navStatus: h.navStatus || 'updated',
     trackingBeta: h.trackingBeta ?? preset?.trackingBeta ?? 0.96,
     defaultFeeRate: h.defaultFeeRate ?? preset?.defaultFeeRate ?? MARKET_META[marketType].defaultFeeRate,
     purchaseLimitText: h.purchaseLimitText ?? preset?.purchaseLimitText ?? '不限购',
     lastDcaDate: h.lastDcaDate ?? null,
-    navUpdatedAt: h.navUpdatedAt ?? `${h.navDate || fallbackNavDate}`,
+    navUpdatedAt: h.navUpdatedAt ?? fallbackNavDate,
+    navSource: h.navSource,
+    navError: h.navError,
   };
 }
 
 export const useFundStore = create<FundStoreState>()(
   persist(
     (set, get) => ({
-      accounts: initialDemo.accounts,
-      holdings: initialDemo.holdings,
-      watchlist: initialDemo.watchlist,
-      transactions: initialDemo.transactions,
-      plans: initialDemo.plans,
-      market: initialDemo.market,
-      dailyHistory: initialDemo.dailyHistory,
-      settings: {
-        theme: 'light',
-        colorScheme: 'cn',
-        hideAmount: false,
-      },
+      accounts: DEFAULT_ACCOUNTS.map((a) => ({ ...a })),
+      holdings: [],
+      watchlist: [],
+      transactions: [],
+      plans: [],
+      market: { ...EMPTY_MARKET },
+      dailyHistory: [],
+      settings: { ...DEFAULT_SETTINGS },
 
       activeTab: 'holdings',
       activeAccountId: 'all',
@@ -1108,7 +1124,7 @@ export const useFundStore = create<FundStoreState>()(
         set({
           accounts: payload.accounts,
           holdings: payload.holdings.map((h) => ensureHoldingFields(h)),
-          watchlist: Array.isArray(payload.watchlist) ? payload.watchlist : DEFAULT_WATCHLIST,
+          watchlist: Array.isArray(payload.watchlist) ? payload.watchlist : [],
           transactions: Array.isArray(payload.transactions)
             ? payload.transactions.map((t) => ({
                 ...t,
@@ -1144,33 +1160,46 @@ export const useFundStore = create<FundStoreState>()(
         return true;
       },
 
-      resetDemoData: () => {
-        const fresh = createDemoDataset();
-        set({
-          accounts: fresh.accounts,
-          holdings: fresh.holdings,
-          watchlist: fresh.watchlist,
-          transactions: fresh.transactions,
-          plans: fresh.plans,
-          market: fresh.market,
-          dailyHistory: fresh.dailyHistory,
-          activeAccountId: 'all',
+      clearAllData: (options) => {
+        const resetSettings = Boolean(options?.resetSettings);
+        // Clean legacy persisted keys too
+        try {
+          ['multi-asset-fund-bao-store-v1', 'multi-asset-fund-bao-store-v2', 'multi-asset-fund-bao-store-v3'].forEach(
+            (k) => localStorage.removeItem(k)
+          );
+          if (resetSettings) {
+            localStorage.removeItem('multi-asset-fund-bao-store-v4');
+          }
+        } catch {
+          // Ignore storage errors silently
+        }
+
+        set((s) => ({
+          accounts: resetSettings ? DEFAULT_ACCOUNTS.map((a) => ({ ...a })) : s.accounts,
+          holdings: [],
+          watchlist: [],
+          transactions: [],
+          plans: [],
+          dailyHistory: [],
+          market: { ...EMPTY_MARKET },
           marketError: null,
           navError: null,
           debugLogs: [],
-        });
-        get().showToast('已重置为多资产演示数据，正在拉取实时行情与官方净值');
-        void get().refreshValuation();
-      },
+          settings: resetSettings ? { ...DEFAULT_SETTINGS } : s.settings,
+          activeAccountId: 'all',
+        }));
 
-      clearAllData: () => {
-        set({ holdings: [], transactions: [], plans: [], dailyHistory: [], activeAccountId: 'all' });
-        get().showToast('已清空所有持仓与流水数据', 'info');
+        get().showToast(
+          resetSettings
+            ? '已恢复出厂设置，全部本地数据与接口配置已清空'
+            : '已清空账本与缓存数据（已保留 API Key 等设置）',
+          'info'
+        );
       },
     }),
     {
-      name: 'multi-asset-fund-bao-store-v3',
-      version: 3,
+      name: 'multi-asset-fund-bao-store-v4',
+      version: 4,
       storage: createJSONStorage(() => localStorage),
       partialize: (state) => ({
         accounts: state.accounts,
@@ -1180,16 +1209,15 @@ export const useFundStore = create<FundStoreState>()(
         plans: state.plans,
         market: {
           ...state.market,
-          debugLogs: [], // never persist huge debug logs to localStorage
+          debugLogs: [],
         },
         dailyHistory: state.dailyHistory,
         settings: state.settings,
       }),
       migrate: (persistedState: unknown) => {
         const s = (persistedState || {}) as Partial<FundStoreState>;
-        const holdings = Array.isArray(s.holdings) ? s.holdings.map((h) => ensureHoldingFields(h)) : initialDemo.holdings;
-        const watchlist = Array.isArray(s.watchlist) && s.watchlist.length > 0 ? s.watchlist : DEFAULT_WATCHLIST;
-        // Drop stale cached mock quotes lacking verified prevClose / source / statusLabel
+        const holdings = Array.isArray(s.holdings) ? s.holdings.map((h) => ensureHoldingFields(h)) : [];
+        const watchlist = Array.isArray(s.watchlist) ? s.watchlist : [];
         const validIndices = Array.isArray(s.market?.indices)
           ? s.market.indices.filter(
               (idx) =>
@@ -1203,7 +1231,7 @@ export const useFundStore = create<FundStoreState>()(
         const market =
           validIndices.length > 0 && s.market
             ? { ...s.market, indices: validIndices, debugLogs: [] }
-            : initialDemo.market;
+            : { ...EMPTY_MARKET };
         return {
           ...s,
           holdings,

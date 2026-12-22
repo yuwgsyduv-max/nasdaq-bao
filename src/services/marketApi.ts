@@ -3,7 +3,7 @@ import type { CoreIndexId, CoreIndexQuote, MarketDebugLog, MarketSnapshot, Marke
 import { formatDateISO, roundTo } from '../utils/finance';
 import { formatShortTime } from '../utils/format';
 import { inferBenchmarkId, inferMarketType } from '../utils/marketRules';
-import { FUND_PRESETS } from '../utils/demoData';
+import { FUND_PRESETS } from '../utils/fundCatalog';
 
 export interface MarketApiConfig {
   proxyBaseUrl?: string;
@@ -156,7 +156,7 @@ async function httpGetText(
 }
 
 function getEndpointUrl(
-  kind: 'em-push2' | 'em-fund' | 'em-search' | 'sina' | 'sina-kline',
+  kind: 'em-push2' | 'em-fund' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
   path: string,
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
@@ -177,8 +177,16 @@ function getEndpointUrl(
     const base = native ? 'https://fundsuggest.eastmoney.com' : '/api/em-search';
     return { url: `${base}${path}`, headers: { Referer: 'https://fund.eastmoney.com/' } };
   }
+  if (kind === 'qq-kline') {
+    const base = native ? 'https://web.ifzq.gtimg.cn' : '/api/qq-kline';
+    return { url: `${base}${path}`, headers: { Referer: 'https://gu.qq.com/' } };
+  }
   if (kind === 'sina') {
     const base = native ? 'https://hq.sinajs.cn' : '/api/sina';
+    return { url: `${base}${path}`, headers: { Referer: 'https://finance.sina.com.cn/' } };
+  }
+  if (kind === 'sina-fx-kline') {
+    const base = native ? 'https://vip.stock.finance.sina.com.cn' : '/api/sina-fx-kline';
     return { url: `${base}${path}`, headers: { Referer: 'https://finance.sina.com.cn/' } };
   }
   const base = native ? 'https://stock2.finance.sina.com.cn' : '/api/sina-kline';
@@ -524,9 +532,14 @@ async function fetchTencentKlineHigh(
   klineSymbol: string,
   ts: number
 ): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
-  const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${encodeURIComponent(klineSymbol)},day,,,500,qfq&r=${ts}`;
+  const endpoint = klineSymbol.startsWith('us.') ? 'usfqkline' : 'fqkline';
+  const ep = getEndpointUrl(
+    'qq-kline',
+    `/appstock/app/${endpoint}/get?param=${encodeURIComponent(klineSymbol)},day,,,500,qfq&r=${ts}`
+  );
+  const url = ep.url;
   try {
-    const res = await httpGetText(url, { timeoutMs: 6500 });
+    const res = await httpGetText(url, { headers: ep.headers, timeoutMs: 6500 });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -647,7 +660,7 @@ const EM_TARGET_DEFS: Array<{
   unit?: string;
   tag?: string;
 }> = [
-  { secid: '100.NDX', id: 'ndx', symbol: 'NDX', name: '纳斯达克100', marketType: 'qdii_us', kind: 'us', tag: 'NDX非综合' },
+  { secid: '100.NDX', id: 'ndx', symbol: 'NDX', name: '纳斯达克100', marketType: 'qdii_us', kind: 'us', tag: 'NDX' },
   { secid: '100.SPX', id: 'spx', symbol: 'SPX', name: '标普500', marketType: 'qdii_us', kind: 'us', tag: '指数' },
   { secid: '133.USDCNH', id: 'usdcnh', symbol: 'USD/CNH', name: '离岸人民币', marketType: 'qdii_us', kind: 'fx_24h', tag: '汇率' },
   { secid: '1.000001', id: 'sse', symbol: '000001', name: '上证指数', marketType: 'a_share', kind: 'a_share' },
@@ -762,7 +775,7 @@ export async function fetchLatestMarketSnapshot(
           else if (key === 'v_sh000688') q = parseTencentAShareIndex(body.split('~'), 'star50', '000688', '科创50');
           else if (key === 'v_hkHSI') q = parseTencentHkIndex(body.split('~'), 'hsi', 'HSI', '恒生指数');
           else if (key === 'v_hkHSTECH') q = parseTencentHkIndex(body.split('~'), 'hstech', 'HSTECH', '恒生科技');
-          else if (key === 'v_usNDX') q = parseTencentUsIndex(body.split('~'), 'ndx', 'NDX', '纳斯达克100', 'NDX非综合');
+          else if (key === 'v_usNDX') q = parseTencentUsIndex(body.split('~'), 'ndx', 'NDX', '纳斯达克100', 'NDX');
           else if (key === 'v_usINX') q = parseTencentUsIndex(body.split('~'), 'spx', 'SPX', '标普500', '指数');
           else if (key === 'v_hf_XAU') q = parseTencentInternationalGold(body.split(','));
 
@@ -1131,3 +1144,186 @@ export function getLatestWeekdayISO(ref: Date = new Date()): string {
   }
   return formatDateISO(d);
 }
+
+// =========================================================================
+// HISTORICAL K-LINE SERIES FOR INDEX / FX / GOLD DETAIL DRAWER
+// =========================================================================
+
+export type KlineRange = '1m' | '3m' | '1y' | 'all';
+
+export interface IndexKlinePoint {
+  date: string;
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+}
+
+export interface IndexKlineSeries {
+  id: CoreIndexId;
+  range: KlineRange;
+  points: IndexKlinePoint[];
+  sourceLabel: string;
+}
+
+const RANGE_DAYS: Record<KlineRange, number> = {
+  '1m': 24,
+  '3m': 66,
+  '1y': 260,
+  all: 1200,
+};
+
+/**
+ * Fetch real historical daily OHLC K-line series for any market quote card.
+ * - Indices (NDX, SPX, SSE, CSI300, ChiNext, STAR50, HSI, HSTECH): Tencent pure JSON fqkline (`CORS: *`)
+ * - Gold (Au99.99 / AU0, XAU): Sina daily futures JSONP (direct HTTPS via CapacitorHttp on Android, proxy on Web)
+ * - FX (USD/CNH): Sina NewForexService daily K-line JSONP (direct HTTPS via CapacitorHttp on Android, proxy on Web)
+ * Strictly NO silent mock fallback — throws descriptive Error on failure.
+ */
+export async function fetchIndexKlineSeries(
+  indexId: CoreIndexId,
+  range: KlineRange
+): Promise<IndexKlineSeries> {
+  const ts = Date.now();
+  const limit = RANGE_DAYS[range];
+
+  // 1. Tencent K-line for US / A-share / HK indices
+  const tencentSym = TENCENT_KLINE_MAP[indexId];
+  if (tencentSym) {
+    const reqCount = Math.min(limit, 640);
+    const endpoint = tencentSym.startsWith('us.') ? 'usfqkline' : 'fqkline';
+    const ep = getEndpointUrl(
+      'qq-kline',
+      `/appstock/app/${endpoint}/get?param=${encodeURIComponent(tencentSym)},day,,,${reqCount},qfq&r=${ts}`
+    );
+    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 7000 });
+    if (!res.ok) {
+      throw new Error(`历史走势拉取失败（腾讯K线 HTTP ${res.status}）`);
+    }
+    let json: { data?: Record<string, { qfqday?: string[][]; day?: string[][] }> };
+    try {
+      json = JSON.parse(res.text);
+    } catch (err) {
+      throw new Error(`腾讯K线解析异常：${describeError(err)}`);
+    }
+    const node = json?.data?.[tencentSym];
+    const rows = node?.qfqday || node?.day || [];
+    const points: IndexKlinePoint[] = [];
+    for (const r of rows) {
+      if (r.length < 5) continue;
+      const open = parseFloat(r[1]);
+      const close = parseFloat(r[2]);
+      const high = parseFloat(r[3]);
+      const low = parseFloat(r[4]);
+      if (!Number.isFinite(close) || close <= 0) continue;
+      points.push({
+        date: String(r[0]),
+        open: Number.isFinite(open) ? open : close,
+        close,
+        high: Number.isFinite(high) ? high : close,
+        low: Number.isFinite(low) ? low : close,
+      });
+    }
+    if (points.length === 0) {
+      throw new Error(`未获取到 ${tencentSym} 有效历史 K 线数据`);
+    }
+    return {
+      id: indexId,
+      range,
+      points,
+      sourceLabel: `腾讯K线 (${tencentSym})`,
+    };
+  }
+
+  // 2. Sina Gold K-line (Au99.99 -> AU0, XAU -> XAU)
+  if (indexId === 'au9999' || indexId === 'xau' || indexId === 'gold') {
+    const isDomestic = indexId !== 'xau';
+    const path = isDomestic
+      ? '/futures/api/jsonp.php/var%20x=/InnerFuturesNewService.getDailyKLine?symbol=AU0'
+      : '/futures/api/jsonp.php/var%20x=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU';
+    const ep = getEndpointUrl('sina-kline', path);
+    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
+    if (!res.ok) {
+      throw new Error(`黄金走势拉取失败（新浪K线 HTTP ${res.status}）`);
+    }
+    const match = res.text.match(/var\s+x=\((\[[\s\S]*\])\);?/);
+    if (!match) {
+      throw new Error('新浪黄金 K 线 JSONP 格式解析异常');
+    }
+    const arr = JSON.parse(match[1]) as Array<Record<string, string>>;
+    const sliced = range === 'all' ? arr.slice(-limit) : arr.slice(-limit);
+    const points: IndexKlinePoint[] = [];
+    for (const row of sliced) {
+      const date = String(row.date || row.d || '').trim();
+      const open = parseFloat(row.open || row.o || '');
+      const close = parseFloat(row.close || row.c || '');
+      const high = parseFloat(row.high || row.h || '');
+      const low = parseFloat(row.low || row.l || '');
+      if (!date || !Number.isFinite(close) || close <= 0) continue;
+      points.push({
+        date,
+        open: Number.isFinite(open) ? open : close,
+        close,
+        high: Number.isFinite(high) ? high : close,
+        low: Number.isFinite(low) ? low : close,
+      });
+    }
+    if (points.length === 0) {
+      throw new Error('未获取到有效黄金历史 K 线数据');
+    }
+    return {
+      id: indexId,
+      range,
+      points,
+      sourceLabel: isDomestic ? '新浪沪金K线 (AU0)' : '新浪伦敦金K线 (XAU)',
+    };
+  }
+
+  // 3. Sina Offshore FX K-line (USD/CNH)
+  if (indexId === 'usdcnh') {
+    const ep = getEndpointUrl(
+      'sina-fx-kline',
+      '/forex/api/jsonp.php/var%20x=/NewForexService.getDayKLine?symbol=fx_susdcnh'
+    );
+    const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 8000 });
+    if (!res.ok) {
+      throw new Error(`汇率走势拉取失败（新浪FX HTTP ${res.status}）`);
+    }
+    const match = res.text.match(/var\s+x=\("([^"]+)"\);?/);
+    if (!match) {
+      throw new Error('新浪外汇 K 线格式解析异常');
+    }
+    const rawRows = match[1].split('|');
+    const sliced = range === 'all' ? rawRows.slice(-limit) : rawRows.slice(-limit);
+    const points: IndexKlinePoint[] = [];
+    for (const raw of sliced) {
+      const cols = raw.split(',');
+      if (cols.length < 5) continue;
+      const date = cols[0].trim();
+      const open = parseFloat(cols[1]);
+      const low = parseFloat(cols[2]);
+      const high = parseFloat(cols[3]);
+      const close = parseFloat(cols[4]);
+      if (!date || !Number.isFinite(close) || close <= 0) continue;
+      points.push({
+        date,
+        open: Number.isFinite(open) ? open : close,
+        close,
+        high: Number.isFinite(high) ? high : close,
+        low: Number.isFinite(low) ? low : close,
+      });
+    }
+    if (points.length === 0) {
+      throw new Error('未获取到有效 USD/CNH 历史走势');
+    }
+    return {
+      id: indexId,
+      range,
+      points,
+      sourceLabel: '新浪外汇K线 (USD/CNH)',
+    };
+  }
+
+  throw new Error(`暂不支持 ${indexId} 的历史 K 线数据源`);
+}
+

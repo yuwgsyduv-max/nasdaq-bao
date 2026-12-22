@@ -74,7 +74,7 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 .pt-safe {
-  padding-top: env(safe-area-inset-top, 0px);
+  padding-top: calc(max(env(safe-area-inset-top, 0px), 28px) + 12px);
 }
 
 /* iOS 26 Liquid Glass Floating Navigation Surfaces (Single-pass GPU blur for 60fps drag) */

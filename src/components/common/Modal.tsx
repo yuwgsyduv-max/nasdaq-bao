@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { SPRING_TACTILE } from './TactileUI';
@@ -24,47 +25,65 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
 }) => {
   useEffect(() => {
     if (!open) return;
-    const prev = document.body.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevDocOverflow = document.documentElement.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prev;
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevDocOverflow;
       window.removeEventListener('keydown', onKey);
     };
   }, [open, onClose]);
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  // Render via Portal directly under document.body so parent CSS transforms / overflow
+  // inside animated Tab containers can NEVER break `position: fixed; bottom: 0`.
+  return createPortal(
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center">
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center"
+          role="dialog"
+          aria-modal="true"
+          data-no-swipe="true"
+        >
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="absolute inset-0 bg-black/35 backdrop-blur-[2px]"
-            onClick={onClose}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 bg-black/38 backdrop-blur-[3px]"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (e.target === e.currentTarget) onClose();
+            }}
           />
           <motion.div
             initial={{ y: '100%' }}
             animate={{ y: 0 }}
             exit={{ y: '100%' }}
             transition={SPRING_TACTILE}
-            className={`relative w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-12px_40px_rgba(0,0,0,0.12)] ${
-              fullHeight ? 'max-h-[92vh]' : 'max-h-[86vh]'
+            className={`relative z-[61] w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] ${
+              fullHeight ? 'max-h-[90vh]' : 'max-h-[85vh]'
             }`}
             onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
           >
             {/* Drag handle pill */}
-            <div className="flex justify-center pt-2.5 pb-1">
+            <div className="shrink-0 flex justify-center pt-2.5 pb-1">
               <div className="w-10 h-1 rounded-full bg-[#ECECE9]" />
             </div>
 
             {(title || subtitle) && (
-              <div className="flex items-start justify-between px-5 pb-3 pt-1">
+              <div className="shrink-0 flex items-start justify-between px-5 pb-3 pt-1 border-b border-black/[0.04]">
                 <div className="min-w-0 pr-2">
                   {title && (
                     <h3 className="text-[17px] font-bold text-[#111111] tracking-tight truncate">
@@ -75,28 +94,41 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
                     <p className="text-xs text-[#8A8A86] mt-0.5 truncate">{subtitle}</p>
                   )}
                 </div>
-                <motion.button
+                <button
                   type="button"
-                  whileTap={{ scale: 0.9 }}
-                  onClick={onClose}
-                  className="w-8 h-8 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center shrink-0"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClose();
+                  }}
+                  className="w-8 h-8 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center shrink-0 active:scale-90 transition-transform"
                   aria-label="关闭"
                 >
                   <X className="w-4 h-4 stroke-[2.2]" />
-                </motion.button>
+                </button>
               </div>
             )}
 
-            <div className="flex-1 overflow-y-auto px-5 pb-4">{children}</div>
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4">
+              {children}
+            </div>
 
-            {footer && (
-              <div className="bg-[#FFFFFF] border-t border-[#EAEAE6] px-5 py-3 pb-safe">
+            {footer ? (
+              <div
+                className="shrink-0 bg-[#FFFFFF] border-t border-[#EAEAE6] px-5 pt-3"
+                style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}
+              >
                 {footer}
               </div>
+            ) : (
+              <div
+                className="shrink-0"
+                style={{ height: 'calc(env(safe-area-inset-bottom, 0px) + 10px)' }}
+              />
             )}
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body
   );
 };

@@ -152,6 +152,13 @@ export default function App() {
           </motion.div>
         </AnimatePresence>
 
+        {/* Fixed top safe-area frosted mask so scrolling content clears system status bar / punch-hole */}
+        <div
+          aria-hidden="true"
+          style={{ height: 'calc(max(env(safe-area-inset-top, 0px), 28px) + 8px)' }}
+          className="pointer-events-none fixed top-0 left-1/2 -translate-x-1/2 z-20 w-full max-w-[420px] bg-gradient-to-b from-[#F4F4F2]/95 via-[#F4F4F2]/78 to-transparent backdrop-blur-md"
+        />
+
         {/* Subtle bottom edge feather so cards fade softly beneath the Liquid Glass capsule */}
         <div
           aria-hidden="true"

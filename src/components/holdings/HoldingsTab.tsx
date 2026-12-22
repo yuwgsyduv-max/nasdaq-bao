@@ -116,7 +116,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       {/* Top Bar */}
-      <header className="px-4 pt-safe pt-6 space-y-3">
+      <header className="px-4 pt-safe space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="text-[11px] font-semibold text-[#8A8A86] tracking-wide mb-0.5 tabular">

@@ -27,6 +27,7 @@ import {
 } from '../../utils/marketRules';
 import { ArcGauge, SPRING_TACTILE } from '../common/TactileUI';
 import { MarketCalibrateModal } from './MarketCalibrateModal';
+import { IndexDetailDrawer } from './IndexDetailDrawer';
 import { FundDetailDrawer } from '../holdings/FundDetailDrawer';
 import type { CoreIndexQuote, MarketTabFilter, WatchlistFund } from '../../types';
 import type { QuickActionMode } from '../holdings/QuickActionSheet';
@@ -86,6 +87,9 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+
+  // Dedicated index/FX/gold detail drawer (strictly separate from calibration modal)
+  const [selectedQuote, setSelectedQuote] = useState<CoreIndexQuote | null>(null);
 
   // Fund detail sheet (supports both held and unheld watchlist funds!)
   const [inspectFund, setInspectFund] = useState<WatchlistFund | null>(null);
@@ -183,7 +187,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
-      <header className="px-4 pt-safe pt-6 space-y-3">
+      <header className="px-4 pt-safe space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5 tabular">
@@ -405,27 +409,32 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                   key={idx.id}
                   type="button"
                   whileTap={{ scale: 0.96 }}
-                  onClick={() => setCalibrateOpen(true)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedQuote(idx);
+                  }}
                   className="soft-card rounded-[20px] px-3.5 py-3 text-left flex flex-col justify-between gap-1.5"
                 >
-                  <div className="flex items-start justify-between w-full gap-1">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1">
-                        <span className="text-xs font-bold text-[#111111] truncate">{idx.name}</span>
-                        {idx.tag && (
-                          <span className="shrink-0 text-[8.5px] px-1 py-[1px] rounded bg-[#ECECE9] text-[#555550] font-bold">
-                            {idx.tag}
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-[9px] text-[#8A8A86] tabular block">
+                  <div className="space-y-0.5 w-full">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[12.5px] font-bold text-[#111111] leading-tight whitespace-nowrap">
+                        {idx.name}
+                      </span>
+                      <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
+                        {SOURCE_LABEL[idx.source]}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span className="text-[9.5px] text-[#8A8A86] tabular">
                         {idx.symbol}
                         {idx.unit ? ` · ${idx.unit}` : ''}
                       </span>
+                      {idx.tag && (
+                        <span className="shrink-0 text-[8.5px] px-1 py-[0.5px] rounded bg-[#ECECE9] text-[#555550] font-bold leading-tight">
+                          {idx.tag}
+                        </span>
+                      )}
                     </div>
-                    <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
-                      {SOURCE_LABEL[idx.source]}
-                    </span>
                   </div>
 
                   <div className="flex items-baseline justify-between tabular">
@@ -492,6 +501,10 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               centerValue={drawdownAbs < 0.05 ? '0.0%' : `-${drawdownAbs.toFixed(1)}%`}
               subLabel={`${featuredIndex.symbol} · ${formatIndexPrice(featuredIndex)}`}
             />
+            <div className="mt-1 px-3 py-1 rounded-full bg-[#F4F4F2] text-[10px] text-[#6F6F6B] tabular text-center">
+              核对来源：{featuredIndex.symbol}（同实时点位标的）· {featuredIndex.highSource || '历史K线'}
+              {featuredIndex.highDate ? ` · ${featuredIndex.highDate}` : ''}
+            </div>
           </motion.section>
         ) : featuredIndex ? (
           <section className="soft-card rounded-[24px] px-4 py-3.5 text-center text-[11px] text-[#8A8A86]">
@@ -660,6 +673,13 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
         onClose={() => setInspectFund(null)}
         onQuickBuy={(h) => onOpenQuickAction({ mode: 'buy', fundCode: h.fundCode })}
         onQuickSell={(h) => onOpenQuickAction({ mode: 'sell', fundCode: h.fundCode })}
+      />
+
+      {/* Dedicated Index / FX / Gold Detail Drawer (rendered via Portal in BottomDrawer) */}
+      <IndexDetailDrawer
+        quote={selectedQuote}
+        onClose={() => setSelectedQuote(null)}
+        onOpenCalibrate={() => setCalibrateOpen(true)}
       />
 
       <MarketCalibrateModal open={calibrateOpen} onClose={() => setCalibrateOpen(false)} />

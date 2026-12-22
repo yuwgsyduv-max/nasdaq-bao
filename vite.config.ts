@@ -24,6 +24,18 @@ const proxyConfig = {
     rewrite: (path: string) => path.replace(/^\/api\/em-search/, ''),
     headers: { ...sharedHeaders, Referer: 'https://fund.eastmoney.com/' },
   },
+  '/api/qq-kline': {
+    target: 'https://web.ifzq.gtimg.cn',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/qq-kline/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://gu.qq.com/' },
+  },
+  '/api/sina-fx-kline': {
+    target: 'https://vip.stock.finance.sina.com.cn',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/sina-fx-kline/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://finance.sina.com.cn/' },
+  },
   '/api/sina-kline': {
     target: 'https://stock2.finance.sina.com.cn',
     changeOrigin: true,

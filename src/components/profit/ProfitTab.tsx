@@ -172,7 +172,7 @@ export const ProfitTab: React.FC = () => {
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
       {/* Dual-tone Header */}
-      <header className="px-4 pt-safe pt-5 flex items-start justify-between gap-2">
+      <header className="px-4 pt-safe flex items-start justify-between gap-2">
         <div>
           <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5">定投轨迹与复盘</div>
           <h1 className="text-[24px] leading-tight tracking-tight">

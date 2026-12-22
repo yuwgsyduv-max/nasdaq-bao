@@ -285,7 +285,8 @@ export const BottomNav: React.FC<BottomNavProps> = ({ onOpenQuickAdd }) => {
         {/* Right: Standalone equal-height circular floating + button */}
         <button
           type="button"
-          onClick={() => {
+          onClick={(e) => {
+            e.stopPropagation();
             triggerHaptic(10);
             onOpenQuickAdd();
           }}

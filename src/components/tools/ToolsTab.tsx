@@ -16,12 +16,11 @@ import {
   Download,
   Upload,
   FileSpreadsheet,
-  RotateCcw,
   Clock,
   ArrowLeftRight,
 } from 'lucide-react';
 import { useFundStore } from '../../store/useFundStore';
-import { FUND_PRESETS } from '../../utils/demoData';
+import { FUND_PRESETS } from '../../utils/fundCatalog';
 import {
   calculateBreakEvenGain,
   calculateDcaCompound,
@@ -64,11 +63,12 @@ export const ToolsTab: React.FC = () => {
   const updateSettings = useFundStore((s) => s.updateSettings);
   const buildExportPayload = useFundStore((s) => s.buildExportPayload);
   const importBackupPayload = useFundStore((s) => s.importBackupPayload);
-  const resetDemoData = useFundStore((s) => s.resetDemoData);
   const clearAllData = useFundStore((s) => s.clearAllData);
   const showToast = useFundStore((s) => s.showToast);
 
   const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [clearAlsoSettings, setClearAlsoSettings] = useState(false);
   const [newPlanCode, setNewPlanCode] = useState(FUND_PRESETS[0].code);
   const [newPlanAccount, setNewPlanAccount] = useState(accounts[0]?.id || 'alipay');
   const [newPlanFreq, setNewPlanFreq] = useState<PlanFrequency>('weekly');
@@ -187,7 +187,7 @@ export const ToolsTab: React.FC = () => {
 
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
-      <header className="px-4 pt-safe pt-5">
+      <header className="px-4 pt-safe">
         <div className="text-[11px] font-semibold text-[#8A8A86] mb-0.5">计划 · 计算 · 备份</div>
         <h1 className="text-[24px] leading-tight tracking-tight">
           <span className="text-[#8A8A86] font-medium">养基 </span>
@@ -596,18 +596,89 @@ export const ToolsTab: React.FC = () => {
             />
           </div>
 
-          <label className="rounded-[20px] bg-[#F4F4F2] px-4 py-2.5 block">
-            <span className="text-[10px] font-semibold text-[#8A8A86] block mb-0.5">
-              OCR 视觉接口 URL（预留）
-            </span>
-            <input
-              type="url"
-              value={settings.ocrApiEndpoint || ''}
-              onChange={(e) => updateSettings({ ocrApiEndpoint: e.target.value })}
-              placeholder="https://your-worker.example.com/ocr"
-              className="w-full bg-transparent text-xs text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none"
-            />
-          </label>
+          <div className="rounded-[22px] bg-[#F4F4F2] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-[#111111]">
+                视觉识别接口（截图导入）
+              </span>
+              <div className="inline-flex rounded-full bg-[#ECECE9] p-0.5 text-[10px] font-bold">
+                {(
+                  [
+                    { id: 'openai', label: 'OpenAI兼容' },
+                    { id: 'gemini', label: 'Gemini' },
+                  ] as const
+                ).map((p) => {
+                  const active = (settings.ocrProvider || 'openai') === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => updateSettings({ ocrProvider: p.id })}
+                      className={`px-2.5 py-0.5 rounded-full transition-colors ${
+                        active ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <label className="rounded-[14px] bg-white px-3 py-2 block">
+              <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                API Base URL
+              </span>
+              <input
+                type="url"
+                value={settings.ocrApiBaseUrl || ''}
+                onChange={(e) => updateSettings({ ocrApiBaseUrl: e.target.value })}
+                placeholder={
+                  (settings.ocrProvider || 'openai') === 'gemini'
+                    ? 'https://generativelanguage.googleapis.com/v1beta'
+                    : 'https://api.openai.com/v1'
+                }
+                className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="rounded-[14px] bg-white px-3 py-2 block">
+                <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                  API Key
+                </span>
+                <input
+                  type="password"
+                  value={settings.ocrApiKey || ''}
+                  onChange={(e) => updateSettings({ ocrApiKey: e.target.value })}
+                  placeholder="sk-..."
+                  autoComplete="off"
+                  className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+                />
+              </label>
+
+              <label className="rounded-[14px] bg-white px-3 py-2 block">
+                <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                  模型名 (Model)
+                </span>
+                <input
+                  type="text"
+                  value={settings.ocrModel || ''}
+                  onChange={(e) => updateSettings({ ocrModel: e.target.value })}
+                  placeholder={
+                    (settings.ocrProvider || 'openai') === 'gemini'
+                      ? 'gemini-2.0-flash'
+                      : 'gpt-4o-mini'
+                  }
+                  className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+                />
+              </label>
+            </div>
+
+            <div className="text-[9.5px] text-[#8A8A86] leading-snug">
+              仅保存在本机 LocalStorage；真机 APK 走原生 HTTPS 直连，兼容 OpenAI / 硅基流动 / 通义 Qwen-VL / Gemini 视觉模型。
+            </div>
+          </div>
 
           <div className="grid grid-cols-3 gap-2">
             <button
@@ -634,28 +705,78 @@ export const ToolsTab: React.FC = () => {
             <input ref={fileImportRef} type="file" accept="application/json" onChange={handleImportJson} className="hidden" />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                if (window.confirm('确认重置为内置 4 个月演示数据？')) resetDemoData();
-              }}
-              className="py-2.5 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1"
-            >
-              <RotateCcw className="w-3.5 h-3.5" /> 重置演示
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (window.confirm('确认清空全部持仓与流水数据？')) clearAllData();
-              }}
-              className="py-2.5 rounded-full bg-[#FCE8E8] text-[#B32626] text-xs font-semibold flex items-center justify-center gap-1"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> 清空数据
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setClearAlsoSettings(false);
+              setClearModalOpen(true);
+            }}
+            className="w-full py-3 rounded-full bg-[#FCE8E8] text-[#B32626] text-xs font-bold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> 清空全部本地数据
+          </button>
         </section>
       </div>
+
+      {/* Clear All Local Data Confirmation Drawer */}
+      <BottomDrawer
+        open={clearModalOpen}
+        onClose={() => setClearModalOpen(false)}
+        title="清空全部本地数据"
+        subtitle="清空后刷新页面仍保持空白状态，不会自动写入示例数据"
+      >
+        <div className="space-y-3">
+          <button
+            type="button"
+            onClick={() => setClearAlsoSettings(false)}
+            className={`w-full text-left rounded-[20px] p-3.5 border transition ${
+              !clearAlsoSettings
+                ? 'bg-[#111111] text-white border-[#111111]'
+                : 'bg-[#F4F4F2] text-[#111111] border-transparent'
+            }`}
+          >
+            <div className="text-xs font-bold">只清账本数据（推荐）</div>
+            <div className={`text-[10.5px] mt-1 leading-relaxed ${!clearAlsoSettings ? 'text-white/65' : 'text-[#8A8A86]'}`}>
+              清空全部持仓、交易流水、自选列表、定投计划与行情缓存；保留你的 API Key、接口地址和配色偏好。
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setClearAlsoSettings(true)}
+            className={`w-full text-left rounded-[20px] p-3.5 border transition ${
+              clearAlsoSettings
+                ? 'bg-[#B32626] text-white border-[#B32626]'
+                : 'bg-[#F4F4F2] text-[#111111] border-transparent'
+            }`}
+          >
+            <div className="text-xs font-bold">恢复出厂设置</div>
+            <div className={`text-[10.5px] mt-1 leading-relaxed ${clearAlsoSettings ? 'text-white/75' : 'text-[#8A8A86]'}`}>
+              清空上述全部账本与缓存，同时清除 API Key、接口地址及所有偏好设置（彻底删除 LocalStorage）。
+            </div>
+          </button>
+
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setClearModalOpen(false)}
+              className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-bold"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearAllData({ resetSettings: clearAlsoSettings });
+                setClearModalOpen(false);
+              }}
+              className="py-3 rounded-full bg-[#EF5B5B] text-white text-xs font-bold"
+            >
+              {clearAlsoSettings ? '确认恢复出厂设置' : '确认清空账本'}
+            </button>
+          </div>
+        </div>
+      </BottomDrawer>
 
       {/* Add Auto-Invest Plan Drawer */}
       <BottomDrawer
