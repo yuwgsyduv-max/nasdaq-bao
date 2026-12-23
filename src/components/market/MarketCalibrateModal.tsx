@@ -48,12 +48,12 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
       open={open}
       onClose={onClose}
       title="全市场校准 / 净值结算"
-      subtitle="手动更新任意核心指数涨跌，或录入基金官方公布净值"
+      subtitle="校准指数涨跌后自动切换首页为「盘中参考估算」重算（不覆盖官方 DWJZ）"
       footer={
         mode === 'intraday' ? (
           <SwipeConfirmSlider
             label={`右滑校准 ${activeIdx?.name || '指数'} · ${formatPercent(previewDecimal)}`}
-            doneLabel="全站估值已重算"
+            doneLabel="已切换估算并重算"
             onConfirm={() => {
               if (Number.isFinite(parsedPct)) {
                 updateIndexManual(selectedIndexId, parsedPct / 100);
@@ -96,6 +96,13 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
               <div className="flex flex-wrap gap-1.5">
                 {(market.indices || []).map((idx) => {
                   const selected = idx.id === selectedIndexId;
+                  const trendColor = selected
+                    ? idx.changePct < 0
+                      ? '#4ADE80'
+                      : idx.changePct > 0
+                        ? '#FCA5A5'
+                        : '#D4D4CE'
+                    : getTrendStyle(idx.changePct).color;
                   return (
                     <button
                       key={idx.id}
@@ -111,7 +118,7 @@ export const MarketCalibrateModal: React.FC<MarketCalibrateModalProps> = ({ open
                       {idx.name}
                       <span
                         className="ml-1 tabular text-[10px]"
-                        style={selected ? { color: '#C7E96E' } : getTrendStyle(idx.changePct)}
+                        style={{ color: trendColor }}
                       >
                         {formatPercent(idx.changePct)}
                       </span>

@@ -43,8 +43,12 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
 
   const setActiveAccountId = useFundStore((s) => s.setActiveAccountId);
   const toggleHideAmount = useFundStore((s) => s.toggleHideAmount);
+  const updateSettings = useFundStore((s) => s.updateSettings);
   const refreshValuation = useFundStore((s) => s.refreshValuation);
   const addAccount = useFundStore((s) => s.addAccount);
+
+  const valuationMode: 'official' | 'estimate' = settings.valuationMode === 'estimate' ? 'estimate' : 'official';
+  const isManualCalibrated = market.dataSource === 'manual';
 
   const [marketFilter, setMarketFilter] = useState<'all' | MarketType>('all');
   const [selectedHoldingId, setSelectedHoldingId] = useState<string | null>(null);
@@ -60,8 +64,8 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
 
   // Full summary for the selected account (used for asset allocation bar)
   const summary = useMemo(
-    () => computePortfolioSummary(accountHoldings, market, transactions),
-    [accountHoldings, market, transactions]
+    () => computePortfolioSummary(accountHoldings, market, transactions, new Date(), valuationMode),
+    [accountHoldings, market, transactions, valuationMode]
   );
 
   const filteredHoldings = useMemo(
@@ -79,12 +83,12 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
       filteredHoldings
         .map((holding) => ({
           holding,
-          metrics: computeHoldingMetrics(holding, market, transactions),
+          metrics: computeHoldingMetrics(holding, market, transactions, valuationMode),
           accountName: accounts.find((a) => a.id === holding.accountId)?.name || '默认',
           meta: MARKET_META[holding.marketType || 'a_share'],
         }))
         .sort((a, b) => b.metrics.currentMarketValue - a.metrics.currentMarketValue),
-    [filteredHoldings, market, transactions, accounts]
+    [filteredHoldings, market, transactions, accounts, valuationMode]
   );
 
   const selectedHolding = useMemo(
@@ -205,12 +209,12 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           transition={SPRING_TACTILE}
           className="soft-card rounded-[28px] p-5 space-y-4"
         >
-          {/* Multi-market factor strip */}
-          <div className="flex items-center justify-between gap-2">
+          {/* Multi-market factor strip (permanently in document flow, fixed min-height to prevent collapse/flicker) */}
+          <div className="flex items-center justify-between gap-2 min-h-[30px]">
             <button
               type="button"
               onClick={() => (keyTickerIndices.length > 0 ? setCalibrateOpen(true) : void refreshValuation())}
-              className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F4F4F2] text-[10.5px] font-semibold tabular overflow-x-auto no-scrollbar min-w-0 hover:bg-[#ECECE9] transition"
+              className="inline-flex items-center gap-2 px-3 h-[28px] rounded-full bg-[#F4F4F2] text-[10.5px] font-semibold tabular overflow-x-auto no-scrollbar min-w-0 hover:bg-[#ECECE9] transition"
             >
               {keyTickerIndices.length === 0 ? (
                 <span className="text-[#8A8A86] whitespace-nowrap">
@@ -229,24 +233,68 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                   </React.Fragment>
                 ))
               )}
+              {isManualCalibrated && (
+                <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full bg-[#111111] text-[#C7E96E] text-[9px] font-bold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#C7E96E]" />
+                  手校
+                </span>
+              )}
               <SlidersHorizontal className="w-3 h-3 text-[#8A8A86] shrink-0" />
             </button>
 
             <span
-              className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                allLsjzSynced
-                  ? 'bg-[#C7E96E] text-[#1D3B0A]'
-                  : 'bg-[#FCE89C] text-[#5C4406]'
+              className={`shrink-0 h-[26px] inline-flex items-center px-2.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                valuationMode === 'estimate'
+                  ? 'bg-[#EAF6C9] text-[#1D3B0A]'
+                  : allLsjzSynced
+                    ? 'bg-[#C7E96E] text-[#1D3B0A]'
+                    : 'bg-[#FCE89C] text-[#5C4406]'
               }`}
             >
-              {allLsjzSynced ? '✓ 官方DWJZ' : isNavRefreshing ? '● 同步净值' : '● 待同步'}
+              {valuationMode === 'estimate'
+                ? isManualCalibrated
+                  ? '● 手校估算'
+                  : '● 参考估算'
+                : allLsjzSynced
+                  ? '✓ 官方DWJZ'
+                  : isNavRefreshing
+                    ? '● 同步净值'
+                    : '● 待同步'}
             </span>
           </div>
 
-          {/* Total Asset Display */}
+          {/* Total Asset Display + Official / Estimate Mode Switcher */}
           <div>
-            <div className="text-xs font-medium text-[#8A8A86] mb-1">
-              总持有市值 (CNY · 按官方单位净值)
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-medium text-[#8A8A86]">
+                {valuationMode === 'estimate'
+                  ? '总持有市值 (CNY · 盘中参考估算)'
+                  : '总持有市值 (CNY · 官方单位净值)'}
+              </span>
+              <div className="inline-flex items-center p-0.5 rounded-full bg-[#ECECE9] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ valuationMode: 'official' })}
+                  className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold transition-colors ${
+                    valuationMode === 'official'
+                      ? 'bg-[#111111] text-white'
+                      : 'text-[#8A8A86]'
+                  }`}
+                >
+                  官方DWJZ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ valuationMode: 'estimate' })}
+                  className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold transition-colors ${
+                    valuationMode === 'estimate'
+                      ? 'bg-[#111111] text-[#C7E96E]'
+                      : 'text-[#8A8A86]'
+                  }`}
+                >
+                  盘中估算
+                </button>
+              </div>
             </div>
             <div className="flex items-baseline tabular tracking-tight leading-none">
               <span className="text-[20px] font-bold text-[#8A8A86] mr-1">¥</span>
@@ -269,7 +317,9 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
           {/* Bento Metrics Row */}
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-[20px] bg-[#F4F4F2] p-3">
-              <div className="text-[10px] font-medium text-[#8A8A86]">最新日收益</div>
+              <div className="text-[10px] font-medium text-[#8A8A86]">
+                {valuationMode === 'estimate' ? '预估日收益' : '最新日收益'}
+              </div>
               <div
                 className="text-[14px] font-extrabold tabular mt-1 leading-tight"
                 style={getTrendStyle(summary.todayProfit)}
@@ -456,10 +506,16 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                         >
                           {meta.confirmLagDays === 0 ? 'T日' : 'T+1'} · {formatShortNavDate(holding.navDate)}
                         </span>
-                        {holding.navSource === 'lsjz' && (
-                          <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-bold">
-                            官方
+                        {valuationMode === 'estimate' ? (
+                          <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
+                            {isManualCalibrated ? '手校估' : '估算'}
                           </span>
+                        ) : (
+                          holding.navSource === 'lsjz' && (
+                            <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-bold">
+                              官方
+                            </span>
+                          )
                         )}
                         {holding.navError && (
                           <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE8E8] text-[#9E2A2B] font-bold">

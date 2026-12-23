@@ -185,6 +185,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
   colorScheme: 'cn',
   hideAmount: false,
+  valuationMode: 'official',
   ocrProvider: 'openai',
   textLlmPreset: 'zhipu',
   textLlmBaseUrl: 'https://open.bigmodel.cn/api/paas/v4',
@@ -521,6 +522,10 @@ export const useFundStore = create<FundStoreState>()(
           });
 
           return {
+            settings: {
+              ...s.settings,
+              valuationMode: 'estimate',
+            },
             market: {
               ...s.market,
               ndxPrice: nextNdxPrice,
@@ -535,7 +540,7 @@ export const useFundStore = create<FundStoreState>()(
             },
           };
         });
-        get().showToast('已手动校准指数行情');
+        get().showToast('已校准指数，已切换至「盘中参考估算」重算');
       },
 
       updateIndexManual: (id, changePct) => {
@@ -550,6 +555,10 @@ export const useFundStore = create<FundStoreState>()(
           const ndx = nextIndices.find((i) => i.id === 'ndx');
           const fx = nextIndices.find((i) => i.id === 'usdcnh');
           return {
+            settings: {
+              ...s.settings,
+              valuationMode: 'estimate',
+            },
             market: {
               ...s.market,
               ndxPrice: ndx?.price ?? s.market.ndxPrice,
@@ -562,7 +571,7 @@ export const useFundStore = create<FundStoreState>()(
             },
           };
         });
-        get().showToast('已手动校准指数涨跌');
+        get().showToast('已手校指数，已切换至「盘中参考估算」重算');
       },
 
       settleOfficialNav: ({ holdingId, todayNav, date }) => {

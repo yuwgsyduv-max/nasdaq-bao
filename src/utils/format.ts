@@ -41,11 +41,13 @@ export function formatCompactProfit(value: number, hide = false): string {
 export function formatPercent(decimalValue: number | null, showSign = true, digits = 2): string {
   if (decimalValue === null || !Number.isFinite(decimalValue)) return '--';
   const pct = decimalValue * 100;
+  const zeroThreshold = 0.5 * Math.pow(10, -digits);
+  if (Math.abs(pct) < zeroThreshold) {
+    return digits > 0 ? `0.${'0'.repeat(digits)}%` : '0%';
+  }
   const formatted = Math.abs(pct).toFixed(digits);
   if (!showSign) return `${pct < 0 ? '-' : ''}${formatted}%`;
-  if (pct > 0.0001) return `+${formatted}%`;
-  if (pct < -0.0001) return `-${formatted}%`;
-  return `0.${'0'.repeat(digits)}%`;
+  return pct > 0 ? `+${formatted}%` : `-${formatted}%`;
 }
 
 export function formatNav(nav: number, digits = 4): string {
@@ -63,14 +65,14 @@ export function formatShares(shares: number, hide = false): string {
 }
 
 export function getTrendStyle(value: number): { color: string } {
-  if (!Number.isFinite(value) || Math.abs(value) < 1e-6) {
+  if (!Number.isFinite(value) || Math.abs(value) < 0.00005) {
     return { color: 'var(--text-secondary)' };
   }
   return { color: value > 0 ? 'var(--color-up)' : 'var(--color-down)' };
 }
 
 export function getTrendBadgeStyle(value: number): { color: string; backgroundColor: string } {
-  if (!Number.isFinite(value) || Math.abs(value) < 1e-6) {
+  if (!Number.isFinite(value) || Math.abs(value) < 0.00005) {
     return { color: 'var(--text-secondary)', backgroundColor: 'var(--bg-trough)' };
   }
   return value > 0

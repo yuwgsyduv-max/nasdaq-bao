@@ -131,11 +131,14 @@ export function calculateHoldingEstimatedChange(
 
 /**
  * Compute all derived live valuation metrics for a single holding.
+ * - 'official' (default): strictly uses official Eastmoney lsjz DWJZ (`latestNav` / `yesterdayNav`).
+ * - 'estimate': applies intraday benchmark change on top of `latestNav` without mutating stored DWJZ.
  */
 export function computeHoldingMetrics(
   holding: Holding,
-  _market: MarketSnapshot,
-  transactions: Transaction[]
+  market: MarketSnapshot,
+  transactions: Transaction[],
+  valuationMode: 'official' | 'estimate' = 'official'
 ): HoldingMetrics {
   const safeShares = Math.max(0, Number.isFinite(holding.shares) ? holding.shares : 0);
   const safeCost = Math.max(0, Number.isFinite(holding.costBasis) ? holding.costBasis : 0);
@@ -145,13 +148,25 @@ export function computeHoldingMetrics(
   const yesterdayMarketValue = safeShares * yesterdayNav;
   const latestMarketValue = safeShares * latestNav;
 
-  // STRICT RULE: Never use inaccurate intraday index-based estimation for fund holdings/P&L.
-  // Always compute strictly from official Eastmoney lsjz DWJZ (latestNav) and previous DWJZ (yesterdayNav).
-  const todayProfit = safeShares * (latestNav - yesterdayNav);
-  const todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
-  const estimatedNav = latestNav;
-  const estimatedChangePct = todayProfitPct;
-  const currentMarketValue = latestMarketValue;
+  let todayProfit: number;
+  let todayProfitPct: number;
+  let estimatedNav: number;
+  let estimatedChangePct: number;
+  let currentMarketValue: number;
+
+  if (valuationMode === 'estimate' && market && Array.isArray(market.indices) && market.indices.length > 0) {
+    estimatedChangePct = calculateHoldingEstimatedChange(holding, market);
+    estimatedNav = latestNav * (1 + estimatedChangePct);
+    todayProfit = latestMarketValue * estimatedChangePct;
+    todayProfitPct = estimatedChangePct;
+    currentMarketValue = safeShares * estimatedNav;
+  } else {
+    todayProfit = safeShares * (latestNav - yesterdayNav);
+    todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
+    estimatedNav = latestNav;
+    estimatedChangePct = todayProfitPct;
+    currentMarketValue = latestMarketValue;
+  }
 
   // Sum pending (in-transit T+1/T+2) buy amounts for this holding
   const pendingTxs = transactions.filter(
@@ -188,7 +203,8 @@ export function computePortfolioSummary(
   holdings: Holding[],
   market: MarketSnapshot,
   transactions: Transaction[],
-  terminalDate: Date = new Date()
+  terminalDate: Date = new Date(),
+  valuationMode: 'official' | 'estimate' = 'official'
 ): PortfolioSummary {
   let confirmedMarketValue = 0;
   let pendingAmount = 0;
@@ -201,7 +217,7 @@ export function computePortfolioSummary(
   const groupValueMap = new Map<MarketType, { value: number; count: number }>();
 
   for (const h of holdings) {
-    const m = computeHoldingMetrics(h, market, transactions);
+    const m = computeHoldingMetrics(h, market, transactions, valuationMode);
     const mt: MarketType = h.marketType || 'a_share';
     confirmedMarketValue += m.currentMarketValue;
     pendingAmount += m.pendingAmount;

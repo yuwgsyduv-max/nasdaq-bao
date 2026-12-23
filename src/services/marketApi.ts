@@ -611,9 +611,19 @@ export function parseEastmoneyBatchSnapshot(
       continue;
     }
 
-    const price = Number(row.f2);
+    const rawPriceVal = row.f2;
+    const rawPriceNum = Number(rawPriceVal);
     const prevClose = Number(row.f18);
-    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
+    const hasValidPrevClose = Number.isFinite(prevClose) && prevClose > 0;
+    const isPreMarketZero =
+      rawPriceVal === '-' ||
+      rawPriceVal === '' ||
+      rawPriceVal === null ||
+      rawPriceVal === undefined ||
+      !Number.isFinite(rawPriceNum) ||
+      rawPriceNum <= 0;
+
+    if (!hasValidPrevClose) {
       quotes.set(
         def.id,
         buildUnavailableQuote(def, `批量价格字段无效 (f2=${String(row.f2)}, f18=${String(row.f18)})`, {
@@ -623,15 +633,18 @@ export function parseEastmoneyBatchSnapshot(
       continue;
     }
 
-    const changePct = verifiedChangePct(price, prevClose);
+    const price = isPreMarketZero ? prevClose : rawPriceNum;
+    const changePct = isPreMarketZero ? 0 : verifiedChangePct(price, prevClose);
     const rawTs = Number(row.f124 ?? 0);
     const bjt = formatBeijingFromF124(rawTs);
     if (bjt.valid) {
       timestamps.set(def.id, rawTs);
     }
-    const session = bjt.valid
-      ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
-      : { isTrading: false, statusLabel: '时间缺失' };
+    const session = isPreMarketZero
+      ? { isTrading: false, statusLabel: '未开盘' }
+      : bjt.valid
+        ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+        : { isTrading: false, statusLabel: '时间缺失' };
 
     quotes.set(def.id, {
       id: def.id,
@@ -753,9 +766,19 @@ async function fetchEastmoneyStockSnapshot(
       };
     }
 
-    const price = Number(d.f43);
+    const rawPriceVal = d.f43;
+    const rawPriceNum = Number(rawPriceVal);
     const prevClose = Number(d.f60);
-    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
+    const hasValidPrevClose = Number.isFinite(prevClose) && prevClose > 0;
+    const isPreMarketZero =
+      rawPriceVal === '-' ||
+      rawPriceVal === '' ||
+      rawPriceVal === null ||
+      rawPriceVal === undefined ||
+      !Number.isFinite(rawPriceNum) ||
+      rawPriceNum <= 0;
+
+    if (!hasValidPrevClose) {
       const reason = `价格字段无效 (f43=${String(d.f43)}, f60=${String(d.f60)})`;
       return {
         quote: buildUnavailableQuote(def, reason, { officialName }),
@@ -773,15 +796,18 @@ async function fetchEastmoneyStockSnapshot(
       };
     }
 
-    const changePct = verifiedChangePct(price, prevClose);
+    const price = isPreMarketZero ? prevClose : rawPriceNum;
+    const changePct = isPreMarketZero ? 0 : verifiedChangePct(price, prevClose);
     const reportedPct = Number(d.f170);
 
     // Compatible timestamp read: stock/get uses f86, ulist.np/get uses f124 (both Unix seconds)
     const rawTs = Number(d.f124 ?? d.f86 ?? 0);
     const bjt = formatBeijingFromF124(rawTs);
-    const session = bjt.valid
-      ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
-      : { isTrading: false, statusLabel: '时间缺失' };
+    const session = isPreMarketZero
+      ? { isTrading: false, statusLabel: '未开盘' }
+      : bjt.valid
+        ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+        : { isTrading: false, statusLabel: '时间缺失' };
 
     const quote: CoreIndexQuote = {
       id: def.id,

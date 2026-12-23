@@ -200,8 +200,12 @@ export const BottomNav: React.FC<BottomNavProps> = ({ onOpenQuickAdd }) => {
 
   return (
     <div
-      className="fixed left-1/2 -translate-x-1/2 z-30 w-full max-w-[420px] px-3.5 pointer-events-none"
-      style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 14px)' }}
+      className="fixed left-1/2 z-30 w-full max-w-[420px] px-3.5 pointer-events-none will-change-transform"
+      style={{
+        bottom: 'calc(env(safe-area-inset-bottom, 0px) + 14px)',
+        transform: 'translate3d(-50%, 0, 0)',
+        opacity: 1,
+      }}
     >
       <div className="flex items-center gap-2.5 w-full">
         {/* Left: Floating Liquid Glass Capsule holding all 4 tabs */}

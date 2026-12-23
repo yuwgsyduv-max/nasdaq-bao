@@ -210,6 +210,7 @@ export interface AppSettings {
   theme: ThemeMode;
   colorScheme: ColorScheme;
   hideAmount: boolean;
+  valuationMode?: 'official' | 'estimate';
   ocrApiEndpoint?: string;
   ocrProvider?: 'openai' | 'gemini';
   ocrApiBaseUrl?: string;
