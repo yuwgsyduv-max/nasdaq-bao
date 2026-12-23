@@ -74,7 +74,7 @@ const buildTimeLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
 export default defineConfig({
   plugins: [react()],
   define: {
-    __APP_VERSION__: JSON.stringify('v13'),
+    __APP_VERSION__: JSON.stringify('v14'),
     __GIT_SHA__: JSON.stringify(readGitShortSha()),
     __BUILD_TIME__: JSON.stringify(buildTimeLabel),
   },

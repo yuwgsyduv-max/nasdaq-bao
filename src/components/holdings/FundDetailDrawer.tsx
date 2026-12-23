@@ -63,10 +63,14 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   const hideAmount = useFundStore((s) => s.settings.hideAmount);
   const modifyHolding = useFundStore((s) => s.modifyHolding);
   const deleteHolding = useFundStore((s) => s.deleteHolding);
+  const recordDividend = useFundStore((s) => s.recordDividend);
   const confirmPendingTransaction = useFundStore((s) => s.confirmPendingTransaction);
   const deleteTransaction = useFundStore((s) => s.deleteTransaction);
 
   const [panel, setPanel] = useState<'overview' | 'edit' | 'txs'>('overview');
+  const [divOpen, setDivOpen] = useState(false);
+  const [divMode, setDivMode] = useState<'cash' | 'reinvest'>('cash');
+  const [divAmount, setDivAmount] = useState('');
   const [editFundCode, setEditFundCode] = useState('');
   const [editFundName, setEditFundName] = useState('');
   const [editShares, setEditShares] = useState('');
@@ -376,6 +380,86 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                 {formatPercent(metrics.todayProfitPct)}
               </div>
             </div>
+          </div>
+
+          <div className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 mb-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px] tabular">
+              <div className="flex items-center gap-3">
+                <span className="text-[#8A8A86]">
+                  累计收益{' '}
+                  <strong style={getTrendStyle(metrics.totalProfit)}>
+                    {formatCurrency(metrics.totalProfit, hideAmount, true)}
+                  </strong>
+                </span>
+                <span className="text-[#8A8A86]">
+                  已实现{' '}
+                  <strong style={getTrendStyle(holding.realizedProfit || 0)}>
+                    {formatCurrency(holding.realizedProfit || 0, hideAmount, true)}
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDivOpen((v) => !v)}
+                className="shrink-0 px-2 py-0.5 rounded-full bg-white text-[#111111] text-[10px] font-bold"
+              >
+                {divOpen ? '收起' : '+ 记录分红'}
+              </button>
+            </div>
+
+            {divOpen && (
+              <div className="pt-2 border-t border-black/[0.06] space-y-2">
+                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-full bg-[#ECECE9]">
+                  <button
+                    type="button"
+                    onClick={() => setDivMode('cash')}
+                    className={`py-1 rounded-full text-[10px] font-bold ${
+                      divMode === 'cash' ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
+                    }`}
+                  >
+                    现金分红（计已实现）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDivMode('reinvest')}
+                    className={`py-1 rounded-full text-[10px] font-bold ${
+                      divMode === 'reinvest' ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
+                    }`}
+                  >
+                    红利再投（加份额）
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={divAmount}
+                    onChange={(e) => setDivAmount(e.target.value)}
+                    placeholder="输入分红金额 (元)"
+                    className="flex-1 rounded-full bg-white px-3 py-1.5 text-xs font-bold text-[#111111] tabular focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const amt = parseFloat(divAmount);
+                      if (!Number.isFinite(amt) || amt <= 0) return;
+                      recordDividend({
+                        holdingId: holding.id,
+                        mode: divMode,
+                        amount: amt,
+                        nav: holding.latestNav,
+                        date: formatDateISO(new Date()),
+                      });
+                      setDivAmount('');
+                      setDivOpen(false);
+                    }}
+                    className="px-3.5 py-1.5 rounded-full bg-[#111111] text-white text-[11px] font-bold shrink-0"
+                  >
+                    记入
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-4 gap-1 py-3 px-2 rounded-[20px] bg-[#F4F4F2] mb-4 text-center">

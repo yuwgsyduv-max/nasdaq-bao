@@ -78,9 +78,11 @@ export function calculateSellOrder(
   const reducedCost = avgCost * safeSellShares;
   const realizedProfit = netProceeds - reducedCost;
 
-  const remainingShares = Math.max(0, safeCurrentShares - safeSellShares);
-  const remainingCostBasis = remainingShares > 1e-8 ? Math.max(0, currentCostBasis - reducedCost) : 0;
-  const newAvgCost = remainingShares > 1e-8 ? remainingCostBasis / remainingShares : 0;
+  const rawRemainingShares = Math.max(0, safeCurrentShares - safeSellShares);
+  const isLiquidated = rawRemainingShares < 0.0001;
+  const remainingShares = isLiquidated ? 0 : rawRemainingShares;
+  const remainingCostBasis = isLiquidated ? 0 : Math.max(0, currentCostBasis - reducedCost);
+  const newAvgCost = isLiquidated ? 0 : remainingCostBasis / remainingShares;
 
   return {
     sellShares: safeSellShares,
@@ -562,4 +564,183 @@ export function formatDateISO(date: Date): string {
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+export interface ModifiedDietzCashFlow {
+  date: string; // YYYY-MM-DD
+  amount: number; // + for buy/inflow, - for sell/outflow
+}
+
+/**
+ * Modified Dietz time-weighted return rate for a period (prevents distortion from large mid-month buys/sells):
+ *   R = periodProfit / (startValue + sum(weight_i * cashFlow_i))
+ * where weight_i = (totalDays - dayOffset_i) / totalDays, clamped to [0, 1].
+ */
+export function calculateModifiedDietz(params: {
+  startValue: number;
+  periodProfit: number;
+  startDate: string;
+  endDate: string;
+  cashFlows: ModifiedDietzCashFlow[];
+}): number {
+  const start = parseLocalDate(params.startDate);
+  const end = parseLocalDate(params.endDate);
+  if (!start || !end) return 0;
+  const totalDays = Math.max(1, (end.getTime() - start.getTime()) / 86400000);
+
+  let weightedFlows = 0;
+  for (const cf of params.cashFlows) {
+    const d = parseLocalDate(cf.date);
+    if (!d) continue;
+    const offset = (d.getTime() - start.getTime()) / 86400000;
+    if (offset < 0 || offset > totalDays) continue;
+    const weight = Math.max(0, Math.min(1, (totalDays - offset) / totalDays));
+    weightedFlows += weight * cf.amount;
+  }
+
+  const denominator = params.startValue + weightedFlows;
+  if (!Number.isFinite(denominator) || denominator <= 1e-6) return 0;
+  return params.periodProfit / denominator;
+}
+
+export interface NavHistoryPointLite {
+  date: string; // YYYY-MM-DD (FSRQ)
+  nav: number;  // DWJZ
+}
+
+/**
+ * Build real DailyHistoryRecord[] from holdings, confirmed transactions, and Eastmoney lsjz DWJZ history.
+ * Strictly computes:
+ *   dailyProfit(t) = sharesAtStartOfDay(t) * (dwjz(t) - dwjz(t-1))
+ * Newly confirmed T-day buys only contribute starting T+1 (strictly tx.date < tDate)!
+ * If a holding only has a single `init` tx (e.g. just imported from screenshot today),
+ * we backfill reference daily profits across its available lsjz history using current shares
+ * so the calendar shows real historical volatility instead of all zeros.
+ */
+export function buildDailyProfitCalendar(params: {
+  holdings: Holding[];
+  transactions: Transaction[];
+  navHistoryByCode: Record<string, NavHistoryPointLite[]>;
+  calendarDateMode?: 'fsrq' | 'update';
+}): import('../types').DailyHistoryRecord[] {
+  const mode = params.calendarDateMode || 'fsrq';
+
+  const nextTradingDay = (dateStr: string): string => {
+    const d = parseLocalDate(dateStr);
+    if (!d) return dateStr;
+    const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+    while (next.getDay() === 0 || next.getDay() === 6) {
+      next.setDate(next.getDate() + 1);
+    }
+    return formatDateISO(next);
+  };
+
+  const dayBuckets = new Map<
+    string,
+    {
+      dailyProfit: number;
+      totalMarketValue: number;
+      totalPrincipal: number;
+      breakdowns: import('../types').DailyFundBreakdown[];
+    }
+  >();
+
+  for (const h of params.holdings) {
+    const confirmedTxs = params.transactions
+      .filter((t) => t.holdingId === h.id && t.status === 'confirmed')
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    if (h.shares <= 0 && confirmedTxs.length === 0) continue;
+
+    const rawPts = params.navHistoryByCode[h.fundCode] || [];
+    if (rawPts.length < 2) continue;
+
+    const pts = [...rawPts].filter((p) => p.nav > 0).sort((a, b) => a.date.localeCompare(b.date));
+    if (pts.length < 2) continue;
+
+    const onlyInitToday =
+      confirmedTxs.length === 0 ||
+      confirmedTxs.every((t) => t.type === 'init' && t.date >= pts[pts.length - 1].date);
+
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const tDate = curr.date;
+
+      let sharesAtStart = 0;
+      let principalAtStart = 0;
+
+      if (onlyInitToday) {
+        sharesAtStart = h.shares;
+        principalAtStart = h.costBasis;
+      } else {
+        for (const tx of confirmedTxs) {
+          // Strict rule: T-day buys start earning profit from T+1 (tx.date < tDate)!
+          if (tx.date < tDate) {
+            if (tx.type === 'sell') {
+              sharesAtStart -= Math.abs(tx.shares);
+              principalAtStart -= Math.abs(tx.amount);
+            } else if (tx.type === 'dividend_reinvest') {
+              sharesAtStart += Math.abs(tx.shares);
+            } else if (tx.type === 'dividend_cash') {
+              // Cash dividend increases realizedProfit, not shares
+            } else {
+              sharesAtStart += Math.abs(tx.shares);
+              principalAtStart += Math.abs(tx.amount);
+            }
+          }
+        }
+        sharesAtStart = Math.max(0, sharesAtStart);
+        principalAtStart = Math.max(0, principalAtStart);
+      }
+
+      if (sharesAtStart <= 0.0001) continue;
+
+      const profit = sharesAtStart * (curr.nav - prev.nav);
+      const changePct = prev.nav > 0 ? (curr.nav - prev.nav) / prev.nav : 0;
+      const mv = sharesAtStart * curr.nav;
+
+      const isQdii = h.marketType === 'qdii_us' || h.marketType === 'qdii_global' || h.marketType === 'hk';
+      const displayDate = mode === 'update' && isQdii ? nextTradingDay(tDate) : tDate;
+
+      const bucket = dayBuckets.get(displayDate) || {
+        dailyProfit: 0,
+        totalMarketValue: 0,
+        totalPrincipal: 0,
+        breakdowns: [],
+      };
+      bucket.dailyProfit += profit;
+      bucket.totalMarketValue += mv;
+      bucket.totalPrincipal += principalAtStart;
+      bucket.breakdowns.push({
+        holdingId: h.id,
+        fundCode: h.fundCode,
+        fundName: h.fundName,
+        accountId: h.accountId,
+        marketType: h.marketType,
+        profit,
+        changePct,
+      });
+      dayBuckets.set(displayDate, bucket);
+    }
+  }
+
+  return Array.from(dayBuckets.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, b]) => {
+      const prevMv = b.totalMarketValue - b.dailyProfit;
+      const dailyReturnPct = prevMv > 0 ? b.dailyProfit / prevMv : 0;
+      return {
+        date,
+        ndxPrice: 0,
+        ndxChangePct: 0,
+        usdCnhChangePct: 0,
+        totalPrincipal: b.totalPrincipal,
+        totalMarketValue: b.totalMarketValue,
+        dailyProfit: b.dailyProfit,
+        dailyReturnPct,
+        status: 'updated' as NavStatus,
+        breakdowns: b.breakdowns,
+      };
+    });
 }

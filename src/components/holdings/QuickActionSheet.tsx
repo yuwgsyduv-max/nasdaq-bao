@@ -810,6 +810,26 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                   />
                 </label>
               </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { val: '0', label: '0%' },
+                  { val: '0.5', label: '0.5%' },
+                  { val: '1.5', label: '1.5% (<7天)' },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setSellFeePct(opt.val)}
+                    className={`py-1.5 rounded-full text-[10.5px] font-bold transition-colors ${
+                      Number(sellFeePct) === Number(opt.val)
+                        ? 'bg-[#111111] text-[#C7E96E]'
+                        : 'bg-[#F4F4F2] text-[#555550]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
 
               {sellPreview && (
                 <div className="rounded-[20px] bg-[#EAF6C9] px-4 py-3 flex items-center justify-between text-xs text-[#1D3B0A]">

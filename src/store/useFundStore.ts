@@ -20,6 +20,7 @@ import type {
   WatchlistFund,
 } from '../types';
 import {
+  buildDailyProfitCalendar,
   calculateBuyOrder,
   calculateHoldingEstimatedChange,
   calculateSellOrder,
@@ -31,6 +32,7 @@ import {
   FUND_PRESETS,
 } from '../utils/fundCatalog';
 import {
+  fetchFundNavHistory,
   fetchLatestMarketSnapshot,
   fetchOfficialFundNav,
   getLatestWeekdayISO,
@@ -142,6 +144,15 @@ interface FundStoreState {
     defaultFeeRate?: number;
   }) => void;
   calibrateAllHoldingsNamesAndNavs: () => Promise<{ updatedCount: number; failedCount: number }>;
+  recordDividend: (params: {
+    holdingId: string;
+    mode: 'cash' | 'reinvest';
+    amount: number;
+    nav?: number;
+    date: string;
+    note?: string;
+  }) => void;
+  backfillProfitCalendar: (calendarDateMode?: 'fsrq' | 'update') => Promise<number>;
   deleteHolding: (holdingId: string) => void;
   confirmPendingTransaction: (txId: string, confirmNav: number, overrideShares?: number) => void;
   deleteTransaction: (txId: string) => void;
@@ -1012,6 +1023,87 @@ export const useFundStore = create<FundStoreState>()(
         return { updatedCount, failedCount };
       },
 
+      recordDividend: ({ holdingId, mode, amount, nav, date, note }) => {
+        const holding = get().holdings.find((h) => h.id === holdingId);
+        if (!holding || !Number.isFinite(amount) || amount <= 0) return;
+        const safeNav = nav && nav > 0 ? nav : holding.latestNav > 0 ? holding.latestNav : 1;
+        const addedShares = mode === 'reinvest' ? amount / safeNav : 0;
+        const tx: Transaction = {
+          id: `tx-div-${Date.now()}`,
+          holdingId,
+          fundCode: holding.fundCode,
+          fundName: holding.fundName,
+          accountId: holding.accountId,
+          marketType: holding.marketType,
+          type: mode === 'cash' ? 'dividend_cash' : 'dividend_reinvest',
+          status: 'confirmed',
+          date,
+          confirmDate: date,
+          amount,
+          fee: 0,
+          feeRate: 0,
+          nav: safeNav,
+          shares: addedShares,
+          realizedProfit: mode === 'cash' ? amount : 0,
+          note:
+            note ||
+            (mode === 'cash'
+              ? `现金分红 +¥${amount.toFixed(2)}`
+              : `红利再投 +${addedShares.toFixed(4)} 份（成本不变）`),
+        };
+        set((s) => ({
+          holdings: s.holdings.map((h) => {
+            if (h.id !== holdingId) return h;
+            if (mode === 'cash') {
+              return { ...h, realizedProfit: (h.realizedProfit || 0) + amount };
+            }
+            const nextShares = h.shares + addedShares;
+            return {
+              ...h,
+              shares: nextShares,
+              avgCost: nextShares > 0 ? h.costBasis / nextShares : 0,
+            };
+          }),
+          transactions: [tx, ...s.transactions],
+        }));
+        get().showToast(
+          mode === 'cash'
+            ? `已记录现金分红 +¥${amount.toFixed(2)}（计入已实现收益）`
+            : `已记录红利再投 +${addedShares.toFixed(2)} 份（总成本不变）`
+        );
+      },
+
+      backfillProfitCalendar: async (calendarDateMode) => {
+        const mode = calendarDateMode || get().settings.calendarDateMode || 'fsrq';
+        const holdings = get().holdings.filter((h) => /^\d{6}$/.test(h.fundCode));
+        if (holdings.length === 0) return 0;
+
+        const uniqueCodes = Array.from(new Set(holdings.map((h) => h.fundCode)));
+        const navHistoryByCode: Record<string, Array<{ date: string; nav: number }>> = {};
+
+        await Promise.allSettled(
+          uniqueCodes.map(async (code) => {
+            const pts = await fetchFundNavHistory(code, 90);
+            if (pts.length >= 2) {
+              navHistoryByCode[code] = pts;
+            }
+          })
+        );
+
+        const records = buildDailyProfitCalendar({
+          holdings: get().holdings,
+          transactions: get().transactions,
+          navHistoryByCode,
+          calendarDateMode: mode,
+        });
+
+        if (records.length > 0) {
+          set({ dailyHistory: records });
+          get().showToast(`已基于官方历史 DWJZ 回填 ${records.length} 个交易日收益日历`);
+        }
+        return records.length;
+      },
+
       deleteHolding: (holdingId) => {
         set((s) => ({
           holdings: s.holdings.filter((h) => h.id !== holdingId),
@@ -1144,15 +1236,22 @@ export const useFundStore = create<FundStoreState>()(
           const benchmarkId =
             preset?.benchmarkId || inferBenchmarkId(item.fundName, marketType);
 
-          // Strictly derive shares & cost from official DWJZ
-          const shares = roundTo(item.marketValue / refNav, 4);
+          // Strictly anchor full-precision accounting ledger from screenshot + official DWJZ
+          const shares = item.marketValue / refNav;
           const costBasis = !item.profitMissing
-            ? Math.max(0.01, roundTo(item.marketValue - item.holdingProfit, 2))
-            : roundTo(item.marketValue, 2);
+            ? Math.max(0.0001, item.marketValue - item.holdingProfit)
+            : item.marketValue;
           const avgCost =
             !item.profitMissing && shares > 0
-              ? roundTo(costBasis / shares, 4)
-              : roundTo(refNav, 4);
+              ? costBasis / shares
+              : refNav;
+          const realizedProfit =
+            !item.profitMissing &&
+            item.totalProfitHint !== null &&
+            item.totalProfitHint !== undefined &&
+            Number.isFinite(item.totalProfitHint)
+              ? item.totalProfitHint - item.holdingProfit
+              : 0;
 
           const code = hasValidCode ? cleanCode : `CUSTOM-${Math.floor(Math.random() * 9000 + 1000)}`;
           const normName = item.fundName.replace(/\s+/g, '').toUpperCase();
@@ -1169,6 +1268,8 @@ export const useFundStore = create<FundStoreState>()(
           if (existing) {
             get().modifyHolding({
               holdingId: existing.id,
+              fundCode: code,
+              fundName: item.fundName,
               shares,
               avgCost,
               latestNav: refNav,
@@ -1184,6 +1285,7 @@ export const useFundStore = create<FundStoreState>()(
                       fundName: item.fundName,
                       fundCode: code,
                       costBasis,
+                      realizedProfit,
                       navStatus: 'updated',
                       navSource: 'lsjz',
                       navUpdatedAt: `${navDate} 官方DWJZ`,
@@ -1206,7 +1308,7 @@ export const useFundStore = create<FundStoreState>()(
                   shares,
                   costBasis,
                   avgCost,
-                  realizedProfit: 0,
+                  realizedProfit,
                   yesterdayNav: prevNav,
                   latestNav: refNav,
                   navDate,

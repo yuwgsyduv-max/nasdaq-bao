@@ -6,7 +6,7 @@ export type MarketTabFilter = 'all' | 'qdii_us' | 'a_share' | 'hk' | 'gold_bond'
 export type ColorScheme = 'cn' | 'us';
 export type ThemeMode = 'light' | 'dark';
 export type NavStatus = 'estimated' | 'updated';
-export type TxType = 'dca' | 'buy' | 'sell' | 'init' | 'adjust';
+export type TxType = 'dca' | 'buy' | 'sell' | 'init' | 'adjust' | 'dividend_cash' | 'dividend_reinvest';
 export type TxStatus = 'confirmed' | 'pending';
 export type PlanFrequency = 'daily' | 'weekly' | 'biweekly' | 'monthly';
 
@@ -215,6 +215,7 @@ export interface AppSettings {
   colorScheme: ColorScheme;
   hideAmount: boolean;
   valuationMode?: 'official' | 'estimate';
+  calendarDateMode?: 'fsrq' | 'update';
   defaultAccountId?: string;
   lastBackupAt?: string;
   ocrApiEndpoint?: string;

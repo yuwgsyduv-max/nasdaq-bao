@@ -12,8 +12,9 @@ import {
   ReferenceDot,
   Legend,
 } from 'recharts';
-import { ChevronLeft, ChevronRight, Award } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Award, RefreshCw } from 'lucide-react';
 import { useFundStore } from '../../store/useFundStore';
+import { calculateModifiedDietz } from '../../utils/finance';
 import {
   formatCompactProfit,
   formatCurrency,
@@ -29,9 +30,15 @@ const ANNUAL_DCA_GOAL = 30000;
 
 export const ProfitTab: React.FC = () => {
   const dailyHistory = useFundStore((s) => s.dailyHistory);
+  const holdings = useFundStore((s) => s.holdings);
   const transactions = useFundStore((s) => s.transactions);
   const accounts = useFundStore((s) => s.accounts);
   const settings = useFundStore((s) => s.settings);
+  const updateSettings = useFundStore((s) => s.updateSettings);
+  const backfillProfitCalendar = useFundStore((s) => s.backfillProfitCalendar);
+
+  const calendarDateMode: 'fsrq' | 'update' = settings.calendarDateMode === 'update' ? 'update' : 'fsrq';
+  const [backfilling, setBackfilling] = useState(false);
 
   const [subTab, setSubTab] = useState<'calendar' | 'smile'>('calendar');
   const now = new Date();
@@ -41,6 +48,13 @@ export const ProfitTab: React.FC = () => {
     dailyHistory[dailyHistory.length - 1]?.date || null
   );
   const [reportOpen, setReportOpen] = useState(false);
+
+  React.useEffect(() => {
+    if (holdings.length > 0 && dailyHistory.length === 0 && !backfilling) {
+      setBackfilling(true);
+      void backfillProfitCalendar(calendarDateMode).finally(() => setBackfilling(false));
+    }
+  }, [holdings.length, dailyHistory.length, backfillProfitCalendar, calendarDateMode, backfilling]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, (typeof dailyHistory)[number]>();
@@ -77,8 +91,32 @@ export const ProfitTab: React.FC = () => {
     const activeDays = positiveDays + negativeDays;
     const winRatePct = activeDays > 0 ? (positiveDays / activeDays) * 100 : 0;
     const maxAbs = monthRecords.reduce((m, r) => Math.max(m, Math.abs(r.dailyProfit)), 120);
-    const startMv = monthRecords[0]?.totalMarketValue || 1;
-    const monthReturnPct = startMv > 0 ? totalProfit / startMv : 0;
+
+    const startDate = `${monthKey}-01`;
+    const lastDay = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const endDate = `${monthKey}-${String(lastDay).padStart(2, '0')}`;
+    const firstRec = monthRecords[0];
+    const startValue = firstRec ? Math.max(0, firstRec.totalMarketValue - firstRec.dailyProfit) : 0;
+    const monthCashFlows = transactions
+      .filter(
+        (t) =>
+          t.status === 'confirmed' &&
+          t.date.startsWith(monthKey) &&
+          (t.type === 'buy' || t.type === 'dca' || t.type === 'sell')
+      )
+      .map((t) => ({
+        date: t.date,
+        amount: t.type === 'sell' ? -Math.abs(t.amount) : Math.abs(t.amount),
+      }));
+
+    // Modified Dietz time-weighted monthly return (prevents distortion from big mid-month buys/sells)
+    const monthReturnPct = calculateModifiedDietz({
+      startValue,
+      periodProfit: totalProfit,
+      startDate,
+      endDate,
+      cashFlows: monthCashFlows,
+    });
 
     let benchFactor = 1;
     monthRecords.forEach((r) => {
@@ -96,7 +134,7 @@ export const ProfitTab: React.FC = () => {
       monthReturnPct,
       benchmarkPct,
     };
-  }, [monthRecords]);
+  }, [monthRecords, monthKey, viewYear, viewMonth, transactions]);
 
   const calendarCells = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
@@ -235,6 +273,50 @@ export const ProfitTab: React.FC = () => {
             >
               {/* Calendar Soft Card */}
               <section className="soft-card rounded-[28px] p-4">
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <div className="inline-flex items-center p-0.5 rounded-full bg-[#ECECE9]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSettings({ calendarDateMode: 'fsrq' });
+                        setBackfilling(true);
+                        void backfillProfitCalendar('fsrq').finally(() => setBackfilling(false));
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold transition-colors ${
+                        calendarDateMode === 'fsrq' ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
+                      }`}
+                    >
+                      按净值日(FSRQ)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSettings({ calendarDateMode: 'update' });
+                        setBackfilling(true);
+                        void backfillProfitCalendar('update').finally(() => setBackfilling(false));
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold transition-colors ${
+                        calendarDateMode === 'update' ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
+                      }`}
+                    >
+                      按更新日(支付宝)
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={backfilling || holdings.length === 0}
+                    onClick={() => {
+                      setBackfilling(true);
+                      void backfillProfitCalendar(calendarDateMode).finally(() => setBackfilling(false));
+                    }}
+                    className="shrink-0 px-2.5 py-1 rounded-full bg-[#F4F4F2] text-[#111111] text-[10px] font-bold inline-flex items-center gap-1 disabled:opacity-45"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${backfilling ? 'animate-spin' : ''}`} />
+                    {backfilling ? '回填中...' : '回填历史'}
+                  </button>
+                </div>
+
                 <div className="flex items-center justify-between mb-3.5">
                   <motion.button
                     type="button"
