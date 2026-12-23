@@ -23,6 +23,7 @@ import {
   Search,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 import { useFundStore } from '../../store/useFundStore';
 import {
   fetchFundNavHistory,
@@ -504,25 +505,43 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#ECECE9] mb-4">
-            {[
-              { id: 'overview' as const, label: '走势曲线', icon: TrendingUp },
-              { id: 'txs' as const, label: `明细 (${fundTxs.length})`, icon: List },
-              { id: 'edit' as const, label: '修改持仓', icon: Pencil },
-            ].map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setPanel(id)}
-                className={`py-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
-                  panel === id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
-                }`}
-              >
-                <Icon className="w-3 h-3" />
-                {label}
-              </button>
-            ))}
-          </div>
+          <SlidingSegmentedControl
+            value={panel}
+            onChange={(v) => setPanel(v as typeof panel)}
+            variant="dark"
+            size="sm"
+            className="mb-4"
+            ariaLabel="持仓详情视图切换"
+            options={[
+              {
+                value: 'overview',
+                label: (
+                  <span className="inline-flex items-center justify-center gap-1">
+                    <TrendingUp className="w-3 h-3" />
+                    走势曲线
+                  </span>
+                ),
+              },
+              {
+                value: 'txs',
+                label: (
+                  <span className="inline-flex items-center justify-center gap-1">
+                    <List className="w-3 h-3" />
+                    明细 ({fundTxs.length})
+                  </span>
+                ),
+              },
+              {
+                value: 'edit',
+                label: (
+                  <span className="inline-flex items-center justify-center gap-1">
+                    <Pencil className="w-3 h-3" />
+                    修改持仓
+                  </span>
+                ),
+              },
+            ]}
+          />
         </>
       ) : (
         <div className="grid grid-cols-3 gap-2 mb-4">

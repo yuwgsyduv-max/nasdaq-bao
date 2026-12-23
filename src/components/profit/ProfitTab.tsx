@@ -23,6 +23,7 @@ import {
   getTrendStyle,
 } from '../../utils/format';
 import { ArcGauge, SPRING_TACTILE } from '../common/TactileUI';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 import { ReportCardModal } from './ReportCardModal';
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
@@ -229,35 +230,18 @@ export const ProfitTab: React.FC = () => {
         </motion.button>
       </header>
 
-      {/* Obsidian Segmented Pill Switcher */}
+      {/* Sliding Segmented Control */}
       <div className="px-4">
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#ECECE9]">
-          {[
-            { id: 'calendar' as const, label: '收益日历' },
-            { id: 'smile' as const, label: '微笑曲线' },
-          ].map((tab) => {
-            const active = subTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSubTab(tab.id)}
-                className="relative py-2 rounded-full text-xs font-bold transition-colors"
-              >
-                {active && (
-                  <motion.span
-                    layoutId="profit-subtab-pill"
-                    transition={SPRING_TACTILE}
-                    className="absolute inset-0 rounded-full bg-[#111111]"
-                  />
-                )}
-                <span className={`relative z-10 ${active ? 'text-white' : 'text-[#8A8A86]'}`}>
-                  {tab.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <SlidingSegmentedControl
+          value={subTab}
+          onChange={setSubTab}
+          variant="dark"
+          ariaLabel="收益视图切换"
+          options={[
+            { value: 'calendar', label: '收益日历' },
+            { value: 'smile', label: '微笑曲线' },
+          ]}
+        />
       </div>
 
       <div className="px-4 space-y-3.5">
@@ -274,34 +258,22 @@ export const ProfitTab: React.FC = () => {
               {/* Calendar Soft Card */}
               <section className="soft-card rounded-[28px] p-4">
                 <div className="flex items-center justify-between gap-2 mb-3">
-                  <div className="inline-flex items-center p-0.5 rounded-full bg-[#ECECE9]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateSettings({ calendarDateMode: 'fsrq' });
-                        setBackfilling(true);
-                        void backfillProfitCalendar('fsrq').finally(() => setBackfilling(false));
-                      }}
-                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold transition-colors ${
-                        calendarDateMode === 'fsrq' ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
-                      }`}
-                    >
-                      按净值日(FSRQ)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateSettings({ calendarDateMode: 'update' });
-                        setBackfilling(true);
-                        void backfillProfitCalendar('update').finally(() => setBackfilling(false));
-                      }}
-                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold transition-colors ${
-                        calendarDateMode === 'update' ? 'bg-[#111111] text-[#C7E96E]' : 'text-[#8A8A86]'
-                      }`}
-                    >
-                      按更新日(支付宝)
-                    </button>
-                  </div>
+                  <SlidingSegmentedControl
+                    value={calendarDateMode}
+                    onChange={(mode) => {
+                      updateSettings({ calendarDateMode: mode });
+                      setBackfilling(true);
+                      void backfillProfitCalendar(mode).finally(() => setBackfilling(false));
+                    }}
+                    variant="dark"
+                    size="sm"
+                    fullWidth={false}
+                    ariaLabel="收益日历日期口径"
+                    options={[
+                      { value: 'fsrq', label: '按净值日(FSRQ)' },
+                      { value: 'update', label: '按更新日(支付宝)' },
+                    ]}
+                  />
 
                   <button
                     type="button"

@@ -13,6 +13,7 @@ import type { CoreIndexQuote } from '../../types';
 import { fetchIndexKlineSeries, type IndexKlineSeries, type KlineRange } from '../../services/marketApi';
 import { formatPercent, getTrendBadgeStyle, getTrendStyle } from '../../utils/format';
 import { BottomDrawer } from '../common/Modal';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 
 interface IndexDetailDrawerProps {
   quote: CoreIndexQuote | null;
@@ -222,23 +223,14 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
           </div>
 
           {/* Range Switcher Pills */}
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-[#ECECE9]">
-            {RANGE_OPTIONS.map((opt) => {
-              const active = range === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setRange(opt.id)}
-                  className={`py-1.5 rounded-full text-[11px] font-bold transition-colors ${
-                    active ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <SlidingSegmentedControl
+            value={range}
+            onChange={setRange}
+            variant="dark"
+            size="sm"
+            ariaLabel="K线时间周期"
+            options={RANGE_OPTIONS.map((opt) => ({ value: opt.id, label: opt.label }))}
+          />
 
           {/* Historical K-line Area Chart */}
           <div className="rounded-[24px] bg-[#F4F4F2] p-3">

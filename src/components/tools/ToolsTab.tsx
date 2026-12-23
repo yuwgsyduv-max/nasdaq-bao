@@ -46,6 +46,7 @@ import {
 } from '../../services/ocrTextLlmService';
 import { BottomDrawer } from '../common/Modal';
 import { FundPicker } from '../common/FundPicker';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 import { ObsidianToggle, TactileStepper } from '../common/TactileUI';
 import { MARKET_META } from '../../utils/marketRules';
 import type { AutoInvestPlan, ExportPayload, MarketType, PlanFrequency } from '../../types';
@@ -381,25 +382,19 @@ export const ToolsTab: React.FC = () => {
             <h2 className="text-sm font-bold text-[#111111]">定投实用工具箱</h2>
             <span className="text-[10px] text-[#8A8A86]">补仓 / 复利 / 配比</span>
           </div>
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-[#ECECE9]">
-            {[
-              { id: 'topup', label: '补仓摊薄' },
-              { id: 'compound', label: '定投复利' },
-              { id: 'rebalance', label: '再平衡' },
-              { id: 'breakeven', label: '回本涨幅' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setCalcTab(t.id as typeof calcTab)}
-                className={`py-1.5 rounded-full text-[11px] font-bold transition-colors ${
-                  calcTab === t.id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+          <SlidingSegmentedControl
+            value={calcTab}
+            onChange={(v) => setCalcTab(v as typeof calcTab)}
+            variant="dark"
+            size="sm"
+            ariaLabel="定投实用工具切换"
+            options={[
+              { value: 'topup', label: '补仓摊薄' },
+              { value: 'compound', label: '定投复利' },
+              { value: 'rebalance', label: '再平衡' },
+              { value: 'breakeven', label: '回本涨幅' },
+            ]}
+          />
 
           {calcTab === 'topup' && (
             <div className="space-y-3">

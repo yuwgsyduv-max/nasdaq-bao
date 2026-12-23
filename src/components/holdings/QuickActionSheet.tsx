@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { FundPicker } from '../common/FundPicker';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
 import { useFundStore } from '../../store/useFundStore';
 import { FUND_PRESETS } from '../../utils/fundCatalog';
@@ -735,26 +736,16 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
           </div>
 
           {/* Top Order Status Toggle: 买入待确认（在途） vs 已确认持仓 */}
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#ECECE9]">
-            <button
-              type="button"
-              onClick={() => setIsPending(true)}
-              className={`py-2 rounded-full text-xs font-bold transition-colors ${
-                isPending ? 'bg-[#FCE89C] text-[#5C4406] shadow-sm' : 'text-[#8A8A86]'
-              }`}
-            >
-              ● 买入待确认（在途）
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsPending(false)}
-              className={`py-2 rounded-full text-xs font-bold transition-colors ${
-                !isPending ? 'bg-[#111111] text-[#C7E96E] shadow-sm' : 'text-[#8A8A86]'
-              }`}
-            >
-              ✓ 已确认持仓
-            </button>
-          </div>
+          <SlidingSegmentedControl
+            value={isPending ? 'pending' : 'confirmed'}
+            onChange={(v) => setIsPending(v === 'pending')}
+            variant="dark"
+            ariaLabel="买入确认状态"
+            options={[
+              { value: 'pending', label: '● 买入待确认（在途）' },
+              { value: 'confirmed', label: '✓ 已确认持仓' },
+            ]}
+          />
 
           <div className="grid grid-cols-2 gap-2">
             <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">

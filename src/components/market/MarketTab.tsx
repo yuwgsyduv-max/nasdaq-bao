@@ -26,6 +26,7 @@ import {
   matchesMarketTabFilter,
 } from '../../utils/marketRules';
 import { ArcGauge, SPRING_TACTILE } from '../common/TactileUI';
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
 import { MarketCalibrateModal } from './MarketCalibrateModal';
 import { IndexDetailDrawer } from './IndexDetailDrawer';
 import { FundDetailDrawer } from '../holdings/FundDetailDrawer';
@@ -219,24 +220,15 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
         </div>
 
         {/* Switchable Market Tab Bar */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-          {MARKET_TAB_FILTERS.map((tab) => {
-            const active = activeMarket === tab.id;
-            return (
-              <motion.button
-                key={tab.id}
-                type="button"
-                whileTap={{ scale: 0.94 }}
-                onClick={() => setActiveMarket(tab.id)}
-                className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-bold transition-colors ${
-                  active ? 'bg-[#111111] text-white' : 'bg-[#ECECE9] text-[#8A8A86]'
-                }`}
-              >
-                {tab.label}
-              </motion.button>
-            );
-          })}
-        </div>
+        <SlidingSegmentedControl
+          value={activeMarket}
+          onChange={(v) => setActiveMarket(v as MarketTabFilter)}
+          variant="dark"
+          size="sm"
+          scrollable
+          ariaLabel="行情市场分类"
+          options={MARKET_TAB_FILTERS.map((tab) => ({ value: tab.id, label: tab.label }))}
+        />
       </header>
 
       <div className="px-4 space-y-3.5">
