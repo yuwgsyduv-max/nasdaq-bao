@@ -89,9 +89,35 @@ export const SwipeConfirmSlider: React.FC<SwipeConfirmSliderProps> = ({
   onConfirm,
 }) => {
   const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLButtonElement>(null);
   const [maxDrag, setMaxDrag] = useState(240);
   const [confirmed, setConfirmed] = useState(false);
   const x = useMotionValue(0);
+
+  const onConfirmRef = useRef(onConfirm);
+  onConfirmRef.current = onConfirm;
+
+  const timersRef = useRef<number[]>([]);
+  const draggingRef = useRef<{ active: boolean; pointerId: number; startX: number; currentX: number }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    currentX: 0,
+  });
+
+  const releaseActivePointer = () => {
+    const state = draggingRef.current;
+    if (state.pointerId !== -1 && thumbRef.current) {
+      try {
+        if (thumbRef.current.hasPointerCapture?.(state.pointerId)) {
+          thumbRef.current.releasePointerCapture(state.pointerId);
+        }
+      } catch {
+        // Ignore if already released
+      }
+    }
+    draggingRef.current = { active: false, pointerId: -1, startX: 0, currentX: 0 };
+  };
 
   useEffect(() => {
     const updateWidth = () => {
@@ -101,7 +127,12 @@ export const SwipeConfirmSlider: React.FC<SwipeConfirmSliderProps> = ({
     };
     updateWidth();
     window.addEventListener('resize', updateWidth);
-    return () => window.removeEventListener('resize', updateWidth);
+    return () => {
+      window.removeEventListener('resize', updateWidth);
+      releaseActivePointer();
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+    };
   }, []);
 
   const labelOpacity = useTransform(x, [0, maxDrag * 0.6], [1, 0]);
@@ -109,15 +140,59 @@ export const SwipeConfirmSlider: React.FC<SwipeConfirmSliderProps> = ({
 
   const triggerConfirm = () => {
     if (confirmed || disabled) return;
+    // Always release pointer capture and drag state BEFORE mutating DOM / closing modal
+    releaseActivePointer();
     setConfirmed(true);
     x.set(maxDrag);
-    window.setTimeout(() => {
-      onConfirm();
-      window.setTimeout(() => {
+
+    const t1 = window.setTimeout(() => {
+      onConfirmRef.current();
+      const t2 = window.setTimeout(() => {
         setConfirmed(false);
         x.set(0);
-      }, 350);
-    }, 520);
+      }, 300);
+      timersRef.current.push(t2);
+    }, 320);
+    timersRef.current.push(t1);
+  };
+
+  const handleThumbPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (confirmed || disabled) return;
+    e.stopPropagation();
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    draggingRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX - x.get(),
+      currentX: x.get(),
+    };
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore unsupported environments
+    }
+  };
+
+  const handleThumbPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const st = draggingRef.current;
+    if (!st.active || st.pointerId !== e.pointerId || confirmed || disabled) return;
+    e.stopPropagation();
+    const nextX = Math.max(0, Math.min(maxDrag, e.clientX - st.startX));
+    st.currentX = nextX;
+    x.set(nextX);
+  };
+
+  const handleThumbPointerEnd = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const st = draggingRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const reachedEnd = st.currentX >= maxDrag * 0.68;
+    releaseActivePointer();
+    if (reachedEnd) {
+      triggerConfirm();
+    } else {
+      x.set(0);
+    }
   };
 
   return (
@@ -126,7 +201,8 @@ export const SwipeConfirmSlider: React.FC<SwipeConfirmSliderProps> = ({
       animate={{
         backgroundColor: confirmed ? '#C7E96E' : '#111111',
       }}
-      transition={{ duration: 0.28, ease: 'easeOut' }}
+      transition={{ duration: 0.24, ease: 'easeOut' }}
+      style={{ touchAction: 'pan-y' }}
       className={`relative h-[54px] w-full rounded-full overflow-hidden select-none flex items-center justify-center p-1.5 ${
         disabled ? 'opacity-40 pointer-events-none' : ''
       }`}
@@ -153,39 +229,41 @@ export const SwipeConfirmSlider: React.FC<SwipeConfirmSliderProps> = ({
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={SPRING_TACTILE}
-          className="absolute inset-0 flex items-center justify-center gap-1.5 text-[14px] font-bold text-[#1D3B0A] tabular"
+          className="absolute inset-0 flex items-center justify-center gap-1.5 text-[14px] font-bold text-[#1D3B0A] tabular pointer-events-none"
         >
           <Check className="w-4 h-4 stroke-[2.8]" />
           {doneLabel}
         </motion.span>
       )}
 
-      {/* Draggable circular thumb */}
+      {/* Leak-free local pointer draggable circular thumb */}
       {!confirmed && (
         <motion.button
+          ref={thumbRef}
           type="button"
-          drag="x"
-          dragConstraints={{ left: 0, right: maxDrag }}
-          dragElastic={0.04}
-          dragMomentum={false}
-          style={{ x }}
+          style={{ x, touchAction: 'none' }}
           whileTap={{ scale: 0.95 }}
-          onDragEnd={() => {
-            if (x.get() >= maxDrag * 0.68) {
-              triggerConfirm();
-            } else {
-              x.set(0);
+          onPointerDown={handleThumbPointerDown}
+          onPointerMove={handleThumbPointerMove}
+          onPointerUp={handleThumbPointerEnd}
+          onPointerCancel={handleThumbPointerEnd}
+          onLostPointerCapture={() => {
+            if (draggingRef.current.active) {
+              const reachedEnd = draggingRef.current.currentX >= maxDrag * 0.68;
+              releaseActivePointer();
+              if (reachedEnd) triggerConfirm();
+              else x.set(0);
             }
           }}
           onDoubleClick={triggerConfirm}
           className="absolute left-1.5 top-1.5 w-[42px] h-[42px] rounded-full bg-white text-[#111111] flex items-center justify-center shadow-[0_3px_10px_rgba(0,0,0,0.18)] cursor-grab active:cursor-grabbing z-10"
           aria-label="向右滑动确认"
         >
-          <ArrowRight className="w-4.5 h-4.5 stroke-[2.4]" />
+          <ArrowRight className="w-4.5 h-4.5 stroke-[2.4] pointer-events-none" />
         </motion.button>
       )}
 
-      {/* Subtle tap fallback button on right edge for desktop users */}
+      {/* Subtle tap fallback button on right edge */}
       {!confirmed && (
         <button
           type="button"

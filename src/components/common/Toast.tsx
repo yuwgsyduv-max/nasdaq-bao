@@ -20,7 +20,7 @@ export const Toast: React.FC = () => {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -10, scale: 0.96 }}
             transition={SPRING_TACTILE}
-            className={`inline-flex items-start gap-2 px-4 py-2.5 rounded-[22px] text-xs font-semibold max-w-[calc(100vw-32px)] sm:max-w-[360px] shadow-[0_10px_28px_rgba(17,17,17,0.18)] ${
+            className={`pointer-events-none inline-flex items-start gap-2 px-4 py-2.5 rounded-[22px] text-xs font-semibold max-w-[calc(100vw-32px)] sm:max-w-[360px] shadow-[0_10px_28px_rgba(17,17,17,0.18)] ${
               toast.type === 'success'
                 ? 'bg-[#111111] text-[#C7E96E]'
                 : toast.type === 'error'

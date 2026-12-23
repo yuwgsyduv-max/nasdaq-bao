@@ -1,8 +1,30 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { SPRING_TACTILE } from './TactileUI';
+
+// Global reference counter so nested/re-rendering modals NEVER lock body overflow permanently
+let openDrawerCount = 0;
+
+function lockBodyScroll() {
+  openDrawerCount += 1;
+  if (openDrawerCount === 1) {
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+  }
+}
+
+function unlockBodyScroll() {
+  openDrawerCount = Math.max(0, openDrawerCount - 1);
+  if (openDrawerCount === 0) {
+    document.body.style.overflow = '';
+    document.documentElement.style.overflow = '';
+    document.body.style.touchAction = '';
+    document.body.style.pointerEvents = '';
+    document.body.style.userSelect = '';
+  }
+}
 
 interface DrawerProps {
   open: boolean;
@@ -23,14 +45,14 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
   footer,
   fullHeight = false,
 }) => {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
-    const prevBodyOverflow = document.body.style.overflow;
-    const prevDocOverflow = document.documentElement.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
+    lockBodyScroll();
 
-    // Support Android hardware/gesture Back button closing the active drawer first
+    // Support Android hardware/gesture Back button closing the active drawer first (runs ONCE per open)
     const marker = `__drawer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     let closedByPop = false;
     try {
@@ -41,16 +63,15 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
 
     const onPopState = () => {
       closedByPop = true;
-      onClose();
+      onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.body.style.overflow = prevBodyOverflow;
-      document.documentElement.style.overflow = prevDocOverflow;
+      unlockBodyScroll();
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKey);
       if (!closedByPop && window.history.state?.modalMarker === marker) {
@@ -61,7 +82,7 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
         }
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (typeof document === 'undefined') return null;
 
@@ -71,7 +92,7 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-[60] flex items-end justify-center"
+          className="fixed inset-0 z-[60] flex items-end justify-center pointer-events-none"
           role="dialog"
           aria-modal="true"
           data-no-swipe="true"
@@ -79,20 +100,20 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            className="fixed inset-0 bg-black/38 backdrop-blur-[3px]"
+            exit={{ opacity: 0, transitionEnd: { display: 'none', pointerEvents: 'none' } }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 bg-black/38 backdrop-blur-[3px] pointer-events-auto"
             onClick={(e) => {
               e.stopPropagation();
-              if (e.target === e.currentTarget) onClose();
+              if (e.target === e.currentTarget) onCloseRef.current();
             }}
           />
           <motion.div
             initial={{ y: '100%' }}
             animate={{ y: 0 }}
-            exit={{ y: '100%' }}
+            exit={{ y: '100%', transitionEnd: { display: 'none', pointerEvents: 'none' } }}
             transition={SPRING_TACTILE}
-            className={`relative z-[61] w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] ${
+            className={`relative z-[61] w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] pointer-events-auto ${
               fullHeight ? 'max-h-[90vh]' : 'max-h-[85vh]'
             }`}
             onClick={(e) => e.stopPropagation()}
