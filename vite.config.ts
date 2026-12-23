@@ -24,6 +24,12 @@ const proxyConfig = {
     rewrite: (path: string) => path.replace(/^\/api\/em-fund/, ''),
     headers: { ...sharedHeaders, Referer: 'https://fundf10.eastmoney.com/' },
   },
+  '/api/em-cdn': {
+    target: 'https://fund.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-cdn/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://fund.eastmoney.com/' },
+  },
   '/api/em-search': {
     target: 'https://fundsuggest.eastmoney.com',
     changeOrigin: true,
@@ -74,7 +80,7 @@ const buildTimeLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
 export default defineConfig({
   plugins: [react()],
   define: {
-    __APP_VERSION__: JSON.stringify('v18'),
+    __APP_VERSION__: JSON.stringify('v19'),
     __GIT_SHA__: JSON.stringify(readGitShortSha()),
     __BUILD_TIME__: JSON.stringify(buildTimeLabel),
   },

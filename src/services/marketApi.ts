@@ -32,6 +32,9 @@ export interface OfficialNavResult {
   navDate: string; // strictly FSRQ
   dailyChangePct: number; // verified (unitNav - prevUnitNav) / prevUnitNav
   reportedGrowthPct?: number; // JZZZL for cross-check logging only
+  navSource?: 'lsjz' | 'pingzhongdata';
+  durationMs?: number;
+  retries?: number;
   log: MarketDebugLog;
 }
 
@@ -156,7 +159,7 @@ async function httpGetText(
 }
 
 function getEndpointUrl(
-  kind: 'em-push2' | 'em-push2his' | 'em-fund' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
+  kind: 'em-push2' | 'em-push2his' | 'em-fund' | 'em-cdn' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
   path: string,
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
@@ -188,6 +191,10 @@ function getEndpointUrl(
   if (kind === 'em-fund') {
     const base = native ? 'https://api.fund.eastmoney.com' : '/api/em-fund';
     return { url: `${base}${path}`, headers: { Referer: 'https://fundf10.eastmoney.com/' } };
+  }
+  if (kind === 'em-cdn') {
+    const base = native ? 'https://fund.eastmoney.com' : '/api/em-cdn';
+    return { url: `${base}${path}`, headers: { Referer: 'https://fund.eastmoney.com/' } };
   }
   if (kind === 'em-search') {
     const base = native ? 'https://fundsuggest.eastmoney.com' : '/api/em-search';
@@ -1221,94 +1228,276 @@ export async function fetchLatestMarketSnapshot(
   };
 }
 
+const LSJZ_TIMEOUT_MS = 10_000;
+const LSJZ_RETRY_DELAYS_MS = [600, 1500];
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatBeijingDateFromMs(epochMs: number): string {
+  const bj = new Date(epochMs + 8 * 3600 * 1000);
+  const y = bj.getUTCFullYear();
+  const m = String(bj.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(bj.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 /**
- * Official historical NAV endpoint ONLY (`https://api.fund.eastmoney.com/f10/lsjz`).
- * Strictly reads DWJZ (单位净值) and FSRQ (净值日期), NEVER LJJZ (累计净值)!
+ * Parse `var Data_netWorthTrend = [...];` from Eastmoney static CDN `pingzhongdata/{code}.js`.
+ * Extracts the latest 2 official unit NAV points (DWJZ equivalent) sorted chronologically.
  */
-export async function fetchOfficialFundNav(fundCode: string): Promise<OfficialNavResult> {
-  const ts = Date.now();
-  const ep = getEndpointUrl(
-    'em-fund',
-    `/f10/lsjz?fundCode=${encodeURIComponent(fundCode)}&pageIndex=1&pageSize=2&_t=${ts}`
-  );
-  const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: 6500 });
-
-  if (!res.ok) {
-    const log: MarketDebugLog = {
-      id: `lsjz-${fundCode}-${ts}`,
-      timestamp: formatShortTime(),
-      source: `Eastmoney lsjz (${fundCode}·${transportTag()})`,
-      url: ep.url,
-      status: res.status,
-      rawPreview: res.text.slice(0, 240),
-      parsedSummary: `请求失败 HTTP ${res.status}`,
-      ok: false,
-    };
-    logDebug(log);
-    throw new Error(`基金 ${fundCode} 官方净值拉取失败 (HTTP ${res.status})`);
+export function parsePingzhongdataNetWorthTrend(jsText: string): {
+  unitNav: number;
+  prevUnitNav: number;
+  navDate: string;
+  dailyChangePct: number;
+  reportedGrowthPct?: number;
+} {
+  const m = jsText.match(/var\s+Data_netWorthTrend\s*=\s*(\[[\s\S]*?\])\s*;/);
+  if (!m || !m[1]) {
+    throw new Error('pingzhongdata 未包含 Data_netWorthTrend 字段');
   }
-
-  let json: {
-    Data?: {
-      LSJZList?: Array<{
-        FSRQ?: string;
-        DWJZ?: string;
-        LJJZ?: string;
-        JZZZL?: string;
-      }>;
-    };
-    ErrCode?: number;
-  };
+  let arr: Array<{ x?: number; y?: number; equityReturn?: number }>;
   try {
-    json = JSON.parse(res.text);
+    arr = JSON.parse(m[1]);
   } catch (err) {
-    throw new Error(`基金 ${fundCode} 官方净值 JSON 解析异常: ${describeError(err)}`);
+    throw new Error(`pingzhongdata JSON 解析失败: ${describeError(err)}`);
   }
-
-  const list = json?.Data?.LSJZList || [];
-  if (list.length === 0) {
-    throw new Error(`基金 ${fundCode} 未返回官方净值列表`);
+  if (!Array.isArray(arr) || arr.length === 0) {
+    throw new Error('pingzhongdata 净值数组为空');
   }
-
-  const latest = list[0];
-  const prev = list[1];
-  const unitNav = parseFloat(latest.DWJZ || '');
-  const navDate = String(latest.FSRQ || '').trim();
-  const prevUnitNav = prev ? parseFloat(prev.DWJZ || '') : Number.NaN;
-  const reportedPct = latest.JZZZL !== undefined && latest.JZZZL !== '' ? parseFloat(latest.JZZZL) / 100 : undefined;
+  const latest = arr[arr.length - 1];
+  const prev = arr.length >= 2 ? arr[arr.length - 2] : undefined;
+  const unitNav = Number(latest?.y);
+  const prevUnitNav = prev ? Number(prev.y) : Number.NaN;
+  const navDate = latest?.x && Number.isFinite(latest.x) ? formatBeijingDateFromMs(latest.x) : '';
+  const reportedGrowthPct =
+    latest?.equityReturn !== undefined && Number.isFinite(Number(latest.equityReturn))
+      ? Number(latest.equityReturn) / 100
+      : undefined;
 
   if (!Number.isFinite(unitNav) || unitNav <= 0 || !navDate) {
-    throw new Error(`基金 ${fundCode} DWJZ/FSRQ 字段无效`);
+    throw new Error('pingzhongdata 末尾净值字段无效');
   }
-
   const dailyChangePct =
     Number.isFinite(prevUnitNav) && prevUnitNav > 0
       ? (unitNav - prevUnitNav) / prevUnitNav
-      : reportedPct !== undefined && Number.isFinite(reportedPct)
-        ? reportedPct
+      : reportedGrowthPct !== undefined
+        ? reportedGrowthPct
         : 0;
 
+  return {
+    unitNav: roundTo(unitNav, 4),
+    prevUnitNav: Number.isFinite(prevUnitNav) && prevUnitNav > 0 ? roundTo(prevUnitNav, 4) : roundTo(unitNav, 4),
+    navDate,
+    dailyChangePct,
+    reportedGrowthPct,
+  };
+}
+
+/**
+ * Fallback static CDN official NAV fetcher (`https://fund.eastmoney.com/pingzhongdata/{code}.js`).
+ * Rarely rate-limited and returns full official unit NAV series in one cached JS file.
+ */
+async function fetchOfficialNavFromPingzhongdata(
+  fundCode: string,
+  lsjzRetries: number,
+  startedAt: number
+): Promise<OfficialNavResult> {
+  const ts = Date.now();
+  const ep = getEndpointUrl('em-cdn', `/pingzhongdata/${encodeURIComponent(fundCode)}.js?v=${ts}`);
+  const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: LSJZ_TIMEOUT_MS });
+  const durationMs = Date.now() - startedAt;
+
+  if (!res.ok) {
+    const log: MarketDebugLog = {
+      id: `pzd-${fundCode}-${ts}`,
+      timestamp: formatShortTime(),
+      source: `pingzhongdata (${fundCode}·${transportTag()})`,
+      url: ep.url,
+      status: res.status,
+      rawPreview: res.text.slice(0, 180),
+      parsedSummary: `备用源失败 HTTP ${res.status} · 耗时 ${durationMs}ms · lsjz重试 ${lsjzRetries}次`,
+      ok: false,
+    };
+    logDebug(log);
+    throw new Error(`基金 ${fundCode} 主备净值源均失败 (CDN HTTP ${res.status})`);
+  }
+
+  const parsed = parsePingzhongdataNetWorthTrend(res.text);
   const log: MarketDebugLog = {
-    id: `lsjz-${fundCode}-${ts}`,
+    id: `pzd-${fundCode}-${ts}`,
     timestamp: formatShortTime(),
-    source: `Eastmoney lsjz (${fundCode}·${transportTag()})`,
+    source: `pingzhongdata (${fundCode}·备用CDN·${durationMs}ms·重试${lsjzRetries}次)`,
     url: ep.url,
     status: res.status,
-    rawPreview: res.text.slice(0, 260),
-    parsedSummary: `DWJZ=${unitNav} (已忽略LJJZ=${latest.LJJZ}), prev=${prevUnitNav}, FSRQ=${navDate}, chg=${(dailyChangePct * 100).toFixed(2)}%`,
+    rawPreview: `Data_netWorthTrend[-1]: y=${parsed.unitNav}, date=${parsed.navDate}`,
+    parsedSummary: `[备用源 pingzhongdata] DWJZ=${parsed.unitNav}, prev=${parsed.prevUnitNav}, FSRQ=${parsed.navDate}, chg=${(parsed.dailyChangePct * 100).toFixed(2)}% · ${durationMs}ms · lsjz重试${lsjzRetries}次`,
     ok: true,
   };
   logDebug(log);
 
   return {
     fundCode,
-    unitNav: roundTo(unitNav, 4),
-    prevUnitNav: Number.isFinite(prevUnitNav) && prevUnitNav > 0 ? roundTo(prevUnitNav, 4) : roundTo(unitNav, 4),
-    navDate,
-    dailyChangePct,
-    reportedGrowthPct: reportedPct,
+    unitNav: parsed.unitNav,
+    prevUnitNav: parsed.prevUnitNav,
+    navDate: parsed.navDate,
+    dailyChangePct: parsed.dailyChangePct,
+    reportedGrowthPct: parsed.reportedGrowthPct,
+    navSource: 'pingzhongdata',
+    durationMs,
+    retries: lsjzRetries,
     log,
   };
+}
+
+/**
+ * Official historical NAV endpoint (`https://api.fund.eastmoney.com/f10/lsjz`):
+ * - Light refresh uses `pageSize=5` to minimize payload & tail latency.
+ * - Timeout relaxed to 10,000ms with `Referer: https://fundf10.eastmoney.com/`.
+ * - Auto-retries 2 times with exponential backoff (600ms, 1500ms).
+ * - On persistent failure/timeout, seamlessly falls back to static CDN `pingzhongdata/{code}.js`.
+ */
+export async function fetchOfficialFundNav(fundCode: string): Promise<OfficialNavResult> {
+  const startedAt = Date.now();
+  let lastErr: unknown = null;
+  let lastStatus = 0;
+  let lastUrl = '';
+
+  for (let attempt = 0; attempt <= LSJZ_RETRY_DELAYS_MS.length; attempt++) {
+    const ts = Date.now();
+    const ep = getEndpointUrl(
+      'em-fund',
+      `/f10/lsjz?fundCode=${encodeURIComponent(fundCode)}&pageIndex=1&pageSize=5&_t=${ts}`
+    );
+    lastUrl = ep.url;
+    try {
+      const res = await httpGetText(ep.url, { headers: ep.headers, timeoutMs: LSJZ_TIMEOUT_MS });
+      lastStatus = res.status;
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const json = JSON.parse(res.text) as {
+        Data?: {
+          LSJZList?: Array<{
+            FSRQ?: string;
+            DWJZ?: string;
+            LJJZ?: string;
+            JZZZL?: string;
+          }>;
+        };
+      };
+      const list = json?.Data?.LSJZList || [];
+      if (list.length === 0) {
+        throw new Error('LSJZList 为空');
+      }
+
+      const latest = list[0];
+      const prev = list[1];
+      const unitNav = parseFloat(latest.DWJZ || '');
+      const navDate = String(latest.FSRQ || '').trim();
+      const prevUnitNav = prev ? parseFloat(prev.DWJZ || '') : Number.NaN;
+      const reportedPct =
+        latest.JZZZL !== undefined && latest.JZZZL !== '' ? parseFloat(latest.JZZZL) / 100 : undefined;
+
+      if (!Number.isFinite(unitNav) || unitNav <= 0 || !navDate) {
+        throw new Error('DWJZ/FSRQ 字段无效');
+      }
+
+      const dailyChangePct =
+        Number.isFinite(prevUnitNav) && prevUnitNav > 0
+          ? (unitNav - prevUnitNav) / prevUnitNav
+          : reportedPct !== undefined && Number.isFinite(reportedPct)
+            ? reportedPct
+            : 0;
+      const durationMs = Date.now() - startedAt;
+
+      const log: MarketDebugLog = {
+        id: `lsjz-${fundCode}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `lsjz (${fundCode}·主源·${durationMs}ms·重试${attempt}次)`,
+        url: ep.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 220),
+        parsedSummary: `[主源 lsjz] DWJZ=${unitNav} (已忽略LJJZ=${latest.LJJZ}), prev=${prevUnitNav}, FSRQ=${navDate}, chg=${(dailyChangePct * 100).toFixed(2)}% · ${durationMs}ms · 重试${attempt}次`,
+        ok: true,
+      };
+      logDebug(log);
+
+      return {
+        fundCode,
+        unitNav: roundTo(unitNav, 4),
+        prevUnitNav: Number.isFinite(prevUnitNav) && prevUnitNav > 0 ? roundTo(prevUnitNav, 4) : roundTo(unitNav, 4),
+        navDate,
+        dailyChangePct,
+        reportedGrowthPct: reportedPct,
+        navSource: 'lsjz',
+        durationMs,
+        retries: attempt,
+        log,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < LSJZ_RETRY_DELAYS_MS.length) {
+        await sleepMs(LSJZ_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+  }
+
+  // Primary `lsjz` failed after 2 retries -> automatically fall back to static CDN `pingzhongdata/{code}.js`
+  try {
+    return await fetchOfficialNavFromPingzhongdata(fundCode, LSJZ_RETRY_DELAYS_MS.length, startedAt);
+  } catch (fallbackErr) {
+    const durationMs = Date.now() - startedAt;
+    const primaryMsg = describeError(lastErr);
+    const fbMsg = describeError(fallbackErr);
+    const log: MarketDebugLog = {
+      id: `lsjz-fail-${fundCode}-${Date.now()}`,
+      timestamp: formatShortTime(),
+      source: `lsjz+CDN (${fundCode}·${durationMs}ms·重试${LSJZ_RETRY_DELAYS_MS.length}次)`,
+      url: lastUrl,
+      status: lastStatus,
+      rawPreview: `主源: ${primaryMsg} | 备用: ${fbMsg}`,
+      parsedSummary: `主备均失败 · 耗时 ${durationMs}ms · 重试 ${LSJZ_RETRY_DELAYS_MS.length}次`,
+      ok: false,
+    };
+    logDebug(log);
+    throw new Error(`基金 ${fundCode} 净值超时(${primaryMsg})`);
+  }
+}
+
+/**
+ * Concurrency-limited batch queue runner for official NAV sync:
+ * strictly caps concurrency (default 2) and waits `batchDelayMs` (default 150ms) between batches.
+ */
+export async function fetchOfficialNavsQueued(
+  codes: string[],
+  options?: { concurrency?: number; batchDelayMs?: number }
+): Promise<Array<{ code: string; status: 'fulfilled'; value: OfficialNavResult } | { code: string; status: 'rejected'; reason: unknown }>> {
+  const concurrency = Math.max(1, options?.concurrency ?? 2);
+  const batchDelayMs = Math.max(0, options?.batchDelayMs ?? 150);
+  const results: Array<
+    | { code: string; status: 'fulfilled'; value: OfficialNavResult }
+    | { code: string; status: 'rejected'; reason: unknown }
+  > = [];
+
+  for (let i = 0; i < codes.length; i += concurrency) {
+    const batch = codes.slice(i, i + concurrency);
+    const settled = await Promise.allSettled(batch.map((code) => fetchOfficialFundNav(code)));
+    settled.forEach((res, idx) => {
+      const code = batch[idx];
+      if (res.status === 'fulfilled') {
+        results.push({ code, status: 'fulfilled', value: res.value });
+      } else {
+        results.push({ code, status: 'rejected', reason: res.reason });
+      }
+    });
+    if (i + concurrency < codes.length && batchDelayMs > 0) {
+      await sleepMs(batchDelayMs);
+    }
+  }
+  return results;
 }
 
 /**
@@ -1517,9 +1706,9 @@ export async function fetchFundNavHistory(
   );
   const { res } = await httpGetTextWithRetry(
     ep.url,
-    { headers: ep.headers, timeoutMs: 8000 },
-    1,
-    300
+    { headers: ep.headers, timeoutMs: LSJZ_TIMEOUT_MS },
+    2,
+    600
   );
   if (!res.ok) {
     throw new Error(`基金 ${fundCode} 历史净值拉取失败 (HTTP ${res.status})`);

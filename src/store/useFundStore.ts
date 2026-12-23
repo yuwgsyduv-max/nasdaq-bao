@@ -35,6 +35,7 @@ import {
   fetchFundNavHistory,
   fetchLatestMarketSnapshot,
   fetchOfficialFundNav,
+  fetchOfficialNavsQueued,
   getLatestWeekdayISO,
   searchFundsEastmoney,
   type FundSearchResult,
@@ -66,6 +67,8 @@ interface FundStoreState {
   isNavRefreshing: boolean;
   marketError: string | null;
   navError: string | null;
+  failedNavCodes: string[];
+  navSyncTimestamps: Record<string, number>;
   debugLogs: MarketDebugLog[];
   toast: ToastState | null;
 
@@ -92,7 +95,7 @@ interface FundStoreState {
 
   // Market & Refresh
   refreshValuation: (options?: { silent?: boolean }) => Promise<void>;
-  refreshOfficialNavs: () => Promise<void>;
+  refreshOfficialNavs: (options?: { onlyCodes?: string[]; force?: boolean }) => Promise<void>;
   updateMarketManual: (
     patch: Partial<Pick<MarketSnapshot, 'ndxChangePct' | 'ndxFuturesChangePct' | 'usdCnhChangePct' | 'ndxPrice' | 'usdCnhPrice'>>
   ) => void;
@@ -276,6 +279,8 @@ export const useFundStore = create<FundStoreState>()(
       isNavRefreshing: false,
       marketError: null,
       navError: null,
+      failedNavCodes: [],
+      navSyncTimestamps: {},
       debugLogs: [],
       toast: null,
 
@@ -403,35 +408,99 @@ export const useFundStore = create<FundStoreState>()(
         }
       },
 
-      refreshOfficialNavs: async () => {
+      refreshOfficialNavs: async (options) => {
         if (get().isNavRefreshing) return;
-        const codes = Array.from(
+        const allHoldings = get().holdings;
+        const allWatchlist = get().watchlist;
+        const allCodes = Array.from(
           new Set(
-            [...get().holdings.map((h) => h.fundCode), ...get().watchlist.map((w) => w.code)].filter(
+            [...allHoldings.map((h) => h.fundCode), ...allWatchlist.map((w) => w.code)].filter(
               (c) => /^\d{6}$/.test(c)
             )
           )
         );
-        if (codes.length === 0) return;
+        const targetPool =
+          options?.onlyCodes && options.onlyCodes.length > 0
+            ? options.onlyCodes.filter((c) => /^\d{6}$/.test(c))
+            : allCodes;
 
-        set({ isNavRefreshing: true, navError: null });
-        const settled = await Promise.allSettled(codes.map((code) => fetchOfficialFundNav(code)));
+        if (targetPool.length === 0) {
+          set({ failedNavCodes: [], navError: null });
+          return;
+        }
+
+        const now = Date.now();
+        const COOLDOWN_MS = 10 * 60 * 1000;
+        const prevSyncMap = get().navSyncTimestamps || {};
+        const isForce = Boolean(options?.force);
+
+        // Smart 10-minute cooldown cache (skipped on manual force refresh or targeted incremental retry)
+        const codes = targetPool.filter((code) => {
+          if (isForce || (options?.onlyCodes && options.onlyCodes.length > 0)) return true;
+          const lastSync = prevSyncMap[code] || 0;
+          const hasValidCachedNav =
+            allHoldings.some((h) => h.fundCode === code && h.latestNav > 0) ||
+            allWatchlist.some((w) => w.code === code && w.unitNav > 0);
+          if (hasValidCachedNav && now - lastSync < COOLDOWN_MS) {
+            return false;
+          }
+          return true;
+        });
+
+        if (codes.length === 0) {
+          return;
+        }
+
+        set({ isNavRefreshing: true });
+        // Strictly capped concurrency=2 queue with 150ms interval between batches
+        const settled = await fetchOfficialNavsQueued(codes, {
+          concurrency: 2,
+          batchDelayMs: 150,
+        });
 
         const successMap = new Map<string, Awaited<ReturnType<typeof fetchOfficialFundNav>>>();
         const failMap = new Map<string, string>();
         const newLogs: MarketDebugLog[] = [];
+        const nextSyncTimestamps = { ...prevSyncMap };
+        const syncedAt = Date.now();
 
-        settled.forEach((res, idx) => {
-          const code = codes[idx];
+        for (const res of settled) {
           if (res.status === 'fulfilled') {
-            successMap.set(code, res.value);
+            successMap.set(res.code, res.value);
+            nextSyncTimestamps[res.code] = syncedAt;
             newLogs.push(res.value.log);
           } else {
-            failMap.set(code, res.reason instanceof Error ? res.reason.message : '官方净值拉取失败');
+            failMap.set(res.code, res.reason instanceof Error ? res.reason.message : '净值同步超时');
           }
-        });
+        }
 
         let autoConfirmedCount = 0;
+
+        // If this was a targeted incremental retry, merge with previous failed codes
+        const nextFailedCodes =
+          options?.onlyCodes && options.onlyCodes.length > 0
+            ? Array.from(
+                new Set([
+                  ...get().failedNavCodes.filter((c) => !successMap.has(c)),
+                  ...Array.from(failMap.keys()),
+                ])
+              )
+            : Array.from(failMap.keys());
+
+        const resolveShortName = (code: string) => {
+          const h = allHoldings.find((it) => it.fundCode === code);
+          const w = allWatchlist.find((it) => it.code === code);
+          const raw = h?.fundName || w?.name || code;
+          return raw.length > 10 ? `${raw.slice(0, 10)}…` : raw;
+        };
+
+        const friendlyNavError =
+          nextFailedCodes.length > 0
+            ? `${nextFailedCodes.length}只基金净值同步超时（${nextFailedCodes
+                .slice(0, 2)
+                .map(resolveShortName)
+                .join('、')}${nextFailedCodes.length > 2 ? '等' : ''}），已暂用缓存`
+            : null;
 
         set((s) => {
           const nextTransactions = s.transactions.map((t) => ({ ...t }));
@@ -466,6 +535,8 @@ export const useFundStore = create<FundStoreState>()(
           return {
             isNavRefreshing: false,
             transactions: nextTransactions,
+            failedNavCodes: nextFailedCodes,
+            navSyncTimestamps: nextSyncTimestamps,
             holdings: s.holdings.map((h) => {
               const ok = successMap.get(h.fundCode);
               const pendingAdd = pendingAddsByHolding.get(h.id);
@@ -482,11 +553,15 @@ export const useFundStore = create<FundStoreState>()(
                   yesterdayNav: ok.prevUnitNav,
                   navDate: ok.navDate,
                   navStatus: 'updated',
-                  navSource: 'lsjz',
+                  navSource: ok.navSource || 'lsjz',
                   navError: undefined,
-                  navUpdatedAt: `${ok.navDate} 官方DWJZ`,
+                  navUpdatedAt:
+                    ok.navSource === 'pingzhongdata'
+                      ? `${ok.navDate} 备用CDN`
+                      : `${ok.navDate} 官方DWJZ`,
                 };
               }
+              // Gracefully keep cached NAV on failure; attach lightweight note
               const failMsg = failMap.get(h.fundCode);
               return failMsg ? { ...h, navError: failMsg } : h;
             }),
@@ -506,11 +581,8 @@ export const useFundStore = create<FundStoreState>()(
               const failMsg = failMap.get(w.code);
               return failMsg ? { ...w, navError: failMsg } : w;
             }),
-            navError:
-              failMap.size > 0
-                ? `有 ${failMap.size}/${codes.length} 只基金官方净值(lsjz)拉取失败，请重试`
-                : null,
-            debugLogs: [...newLogs, ...s.debugLogs].slice(0, 40),
+            navError: friendlyNavError,
+            debugLogs: [...newLogs, ...s.debugLogs].slice(0, 60),
           };
         });
 
@@ -526,16 +598,15 @@ export const useFundStore = create<FundStoreState>()(
 
         // Silently backfill due auto-DCA trading-day orders before NAV sync so published DWJZ auto-confirms them immediately
         get().runAutoDcaPlans(undefined, { skipNavSync: true });
-        const navPromise = get().refreshOfficialNavs();
+        const navPromise = get().refreshOfficialNavs({ force: !silent });
 
         try {
           const next = await fetchLatestMarketSnapshot(get().market);
           await navPromise;
-          const navErr = get().navError;
           set((s) => ({
             market: next,
             marketError: next.errorMessage || null,
-            debugLogs: [...(next.debugLogs || []), ...s.debugLogs].slice(0, 50),
+            debugLogs: [...(next.debugLogs || []), ...s.debugLogs].slice(0, 60),
             isRefreshing: false,
           }));
           if (!silent) {
@@ -545,13 +616,9 @@ export const useFundStore = create<FundStoreState>()(
                 : next.dataSource === 'tencent+sina'
                   ? '腾讯+新浪'
                   : '部分源';
-            if (next.errorMessage || navErr) {
-              get().showToast(
-                next.errorMessage || navErr || '部分行情或净值拉取失败',
-                'error'
-              );
-            } else {
-              get().showToast(`行情与官方净值已刷新 · ${srcLabel} (${next.lastUpdated})`, 'info');
+            // Keep UI calm: no harsh red floating Toast for individual delayed fund NAVs
+            if (!next.errorMessage) {
+              get().showToast(`行情与净值已刷新 · ${srcLabel} (${next.lastUpdated})`, 'info');
             }
           }
         } catch (err) {
@@ -564,7 +631,7 @@ export const useFundStore = create<FundStoreState>()(
           set((s) => ({
             isRefreshing: false,
             marketError: msg,
-            debugLogs: [...errLogs, ...s.debugLogs].slice(0, 50),
+            debugLogs: [...errLogs, ...s.debugLogs].slice(0, 60),
             market: {
               ...s.market,
               indices: s.market.indices,
@@ -572,9 +639,6 @@ export const useFundStore = create<FundStoreState>()(
               errorMessage: msg,
             },
           }));
-          if (!silent) {
-            get().showToast(`行情拉取失败：${msg.slice(0, 48)}`, 'error');
-          }
         }
       },
 
@@ -1680,6 +1744,8 @@ export const useFundStore = create<FundStoreState>()(
           market: { ...EMPTY_MARKET },
           marketError: null,
           navError: null,
+          failedNavCodes: [],
+          navSyncTimestamps: {},
           debugLogs: [],
           settings: resetSettings ? { ...DEFAULT_SETTINGS } : s.settings,
           activeAccountId: 'all',
@@ -1703,6 +1769,7 @@ export const useFundStore = create<FundStoreState>()(
         watchlist: state.watchlist,
         transactions: state.transactions,
         plans: state.plans,
+        navSyncTimestamps: state.navSyncTimestamps,
         market: {
           ...state.market,
           debugLogs: [],

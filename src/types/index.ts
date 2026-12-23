@@ -129,7 +129,7 @@ export interface Holding {
   purchaseLimitText: string;
   lastDcaDate: string | null;
   navUpdatedAt: string;
-  navSource?: 'lsjz' | 'manual' | 'init';
+  navSource?: 'lsjz' | 'pingzhongdata' | 'manual' | 'init';
   navError?: string;
 }
 

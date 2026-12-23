@@ -44,11 +44,13 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
   const isNavRefreshing = useFundStore((s) => s.isNavRefreshing);
   const marketError = useFundStore((s) => s.marketError);
   const navError = useFundStore((s) => s.navError);
+  const failedNavCodes = useFundStore((s) => s.failedNavCodes);
 
   const setActiveAccountId = useFundStore((s) => s.setActiveAccountId);
   const toggleHideAmount = useFundStore((s) => s.toggleHideAmount);
   const updateSettings = useFundStore((s) => s.updateSettings);
   const refreshValuation = useFundStore((s) => s.refreshValuation);
+  const refreshOfficialNavs = useFundStore((s) => s.refreshOfficialNavs);
   const addAccount = useFundStore((s) => s.addAccount);
 
   const valuationMode: 'official' | 'estimate' = settings.valuationMode === 'estimate' ? 'estimate' : 'official';
@@ -212,18 +214,24 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
       </header>
 
       <div className="px-4 space-y-4">
-        {/* Explicit error banner ONLY for official lsjz NAV failures on HoldingsTab (market errors stay on MarketTab) */}
+        {/* Calm inline notice for individual delayed fund NAVs (never blocks UI or triggers full refetch) */}
         {navError && (
-          <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
-            <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
+          <div className="rounded-[18px] bg-[#FCE89C]/55 border border-[#D49A18]/25 px-3.5 py-2 flex items-center justify-between gap-2.5">
+            <div className="text-[11px] font-medium text-[#5C4406] leading-snug">
               <div>{navError}</div>
             </div>
             <button
               type="button"
-              onClick={() => void refreshValuation()}
-              className="shrink-0 px-3 py-1 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
+              disabled={isNavRefreshing}
+              onClick={() =>
+                void refreshOfficialNavs({
+                  onlyCodes: failedNavCodes.length > 0 ? failedNavCodes : undefined,
+                  force: true,
+                })
+              }
+              className="shrink-0 px-3 py-1 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold disabled:opacity-50"
             >
-              重试
+              {isNavRefreshing ? '补拉中…' : '单独补拉'}
             </button>
           </div>
         )}

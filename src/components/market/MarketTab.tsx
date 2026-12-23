@@ -69,6 +69,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
   const isNavRefreshing = useFundStore((s) => s.isNavRefreshing);
   const marketError = useFundStore((s) => s.marketError);
   const navError = useFundStore((s) => s.navError);
+  const failedNavCodes = useFundStore((s) => s.failedNavCodes);
   const debugLogs = useFundStore((s) => s.debugLogs);
 
   const refreshValuation = useFundStore((s) => s.refreshValuation);
@@ -232,14 +233,13 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
       </header>
 
       <div className="px-4 space-y-3.5">
-        {/* Explicit Error Banner (zero silent mock fallback) */}
-        {(marketError || navError) && (
+        {/* Explicit Error Banner for index snapshot failures */}
+        {marketError && (
           <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
             <div className="flex items-start gap-2 min-w-0">
               <AlertTriangle className="w-4 h-4 text-[#9E2A2B] shrink-0 mt-0.5" />
               <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
-                {marketError && <div>{marketError}</div>}
-                {navError && <div className={marketError ? 'mt-0.5 opacity-90' : ''}>{navError}</div>}
+                <div>{marketError}</div>
               </div>
             </div>
             <button
@@ -248,6 +248,28 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
               className="shrink-0 px-3 py-1.5 rounded-full bg-[#9E2A2B] text-white text-[10.5px] font-bold"
             >
               重试
+            </button>
+          </div>
+        )}
+
+        {/* Calm inline notice for delayed fund NAVs (incremental retry only!) */}
+        {navError && (
+          <div className="rounded-[18px] bg-[#FCE89C]/55 border border-[#D49A18]/25 px-3.5 py-2 flex items-center justify-between gap-2.5">
+            <div className="text-[11px] font-medium text-[#5C4406] leading-snug">
+              <div>{navError}</div>
+            </div>
+            <button
+              type="button"
+              disabled={isNavRefreshing}
+              onClick={() =>
+                void refreshOfficialNavs({
+                  onlyCodes: failedNavCodes.length > 0 ? failedNavCodes : undefined,
+                  force: true,
+                })
+              }
+              className="shrink-0 px-3 py-1 rounded-full bg-[#111111] text-[#C7E96E] text-[10.5px] font-bold disabled:opacity-50"
+            >
+              {isNavRefreshing ? '补拉中…' : '单独补拉'}
             </button>
           </div>
         )}
