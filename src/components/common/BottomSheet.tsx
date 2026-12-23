@@ -1,8 +1,6 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
-import { SPRING_TACTILE } from './TactileUI';
 
 // Global reference counter & LIFO marker stack so nested/switching sheets NEVER lock body scroll
 // or kill a newly opened sibling sheet with a stale `history.back()` popstate event.
@@ -30,7 +28,7 @@ function unlockBodyScroll() {
 
 const DISMISS_DISTANCE_PX = 100;
 const DISMISS_VELOCITY_PX_PER_MS = 0.45;
-const SPRING_BACK_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const EASE_OUT_EXPO = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const DRAG_IGNORE_SELECTOR =
   '[data-no-sheet-drag], .no-sheet-drag, input, textarea, select, [role="slider"]';
 
@@ -46,12 +44,12 @@ export interface BottomSheetProps {
 }
 
 /**
- * Global reusable BottomSheet with 60fps drag-to-dismiss gesture:
- * - Handle + header area always supports downward drag.
- * - Body area only captures downward drag when internal scroll container is at `scrollTop <= 0`.
- * - Upward pull applies soft damping (`deltaY * 0.2`) and springs back on release.
- * - Linear backdrop fade synchronized with pull distance.
- * - Zero `window`/`document` `passive: false` listeners, zero `setPointerCapture` -> leak-free & never freezes UI.
+ * Global reusable BottomSheet driven purely by ONE unified `translate3d(0, y, 0)` + CSS `transition` pipeline.
+ * ZERO Framer Motion `AnimatePresence` / CSS `@keyframes` conflicts:
+ * - On release past threshold, continues seamlessly from current `dragY` -> `sheetHeight` (no teleport, no replay!).
+ * - If already dragged >= 85% of sheet height, finishes cleanly in 80ms.
+ * - Close button (`×`), backdrop tap, Escape, and Android Back share the exact same single-pass exit.
+ * - Zero `window`/`document` `passive: false` listeners, zero `setPointerCapture`.
  */
 export const BottomSheet: React.FC<BottomSheetProps> = ({
   open,
@@ -66,10 +64,13 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const [rendered, setRendered] = useState(open);
   const sheetRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
+  const isClosingRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   const dragRef = useRef<{
     active: boolean;
@@ -78,7 +79,6 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
     draggingSheet: boolean;
     startX: number;
     startY: number;
-    startTime: number;
     lastY: number;
     lastTime: number;
     velocityY: number;
@@ -90,42 +90,150 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
     draggingSheet: false,
     startX: 0,
     startY: 0,
-    startTime: 0,
     lastY: 0,
     lastTime: 0,
     velocityY: 0,
     currentOffsetY: 0,
   });
 
-  const resetVisualsImmediately = useCallback(() => {
-    const sheet = sheetRef.current;
-    const backdrop = backdropRef.current;
-    if (sheet) {
-      sheet.style.transition = '';
-      sheet.style.transform = '';
-    }
-    if (backdrop) {
-      backdrop.style.transition = '';
-      backdrop.style.opacity = '';
-    }
-  }, []);
-
-  const clearPendingCloseTimer = useCallback(() => {
+  const clearTimers = useCallback(() => {
     if (closeTimerRef.current !== null) {
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
   }, []);
 
-  useEffect(() => {
-    if (!open) {
-      clearPendingCloseTimer();
+  /**
+   * Single unified exit transition: ALWAYS starts from current `startOffsetY` (never resets to 0!).
+   */
+  const startDismissTransition = useCallback(
+    (startOffsetY?: number) => {
+      if (isClosingRef.current) return;
+      isClosingRef.current = true;
       dragRef.current.active = false;
       dragRef.current.draggingSheet = false;
-      resetVisualsImmediately();
-      return;
+      clearTimers();
+
+      const sheet = sheetRef.current;
+      const backdrop = backdropRef.current;
+      const currentY =
+        startOffsetY !== undefined ? startOffsetY : dragRef.current.currentOffsetY;
+      const sheetHeight = sheet?.offsetHeight || window.innerHeight || 600;
+      const targetY = Math.max(sheetHeight, window.innerHeight || 600);
+
+      // If user already dragged >= 85% off-screen, shorten exit to 80ms so it finishes instantly
+      const durationMs = currentY >= sheetHeight * 0.85 ? 80 : 220;
+
+      if (backdrop) {
+        backdrop.style.pointerEvents = 'none';
+        backdrop.style.transition = `opacity ${durationMs}ms ease-out`;
+        backdrop.style.opacity = '0';
+      }
+
+      if (sheet) {
+        sheet.style.pointerEvents = 'none';
+        // Anchor inline transform at currentY first only if not already set during drag
+        if (startOffsetY === undefined) {
+          sheet.style.transition = 'none';
+          sheet.style.transform = `translate3d(0, ${currentY}px, 0)`;
+          // Force style commit so transition always interpolates smoothly from currentY
+          void sheet.offsetHeight;
+        }
+        sheet.style.transition = `transform ${durationMs}ms ${EASE_OUT_EXPO}`;
+        sheet.style.transform = `translate3d(0, ${targetY}px, 0)`;
+      }
+
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimers();
+        if (sheet) {
+          sheet.removeEventListener('transitionend', onTransitionEnd);
+        }
+        setRendered(false);
+        isClosingRef.current = false;
+        dragRef.current.currentOffsetY = 0;
+        onCloseRef.current();
+      };
+
+      const onTransitionEnd = (e: TransitionEvent) => {
+        if (e.target === sheet && e.propertyName === 'transform') {
+          finish();
+        }
+      };
+
+      if (sheet) {
+        sheet.addEventListener('transitionend', onTransitionEnd);
+      }
+      // Timeout fallback guarantees cleanup even if transitionend is skipped
+      closeTimerRef.current = window.setTimeout(finish, durationMs + 40);
+    },
+    [clearTimers]
+  );
+
+  // Sync mount & entrance animation
+  useEffect(() => {
+    if (open) {
+      isClosingRef.current = false;
+      dragRef.current.currentOffsetY = 0;
+      setRendered(true);
+    } else {
+      // External close (e.g. switching directly from FundDetailDrawer to QuickActionSheet)
+      clearTimers();
+      isClosingRef.current = false;
+      dragRef.current.active = false;
+      dragRef.current.draggingSheet = false;
+      dragRef.current.currentOffsetY = 0;
+      setRendered(false);
+    }
+  }, [open, clearTimers]);
+
+  // Run enter transition once mounted in DOM
+  useEffect(() => {
+    if (!rendered || !open) return;
+    const sheet = sheetRef.current;
+    const backdrop = backdropRef.current;
+
+    if (sheet) {
+      sheet.style.pointerEvents = 'auto';
+      sheet.style.transition = 'none';
+      sheet.style.transform = 'translate3d(0, 100%, 0)';
+    }
+    if (backdrop) {
+      backdrop.style.pointerEvents = 'auto';
+      backdrop.style.transition = 'none';
+      backdrop.style.opacity = '0';
     }
 
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = window.requestAnimationFrame(() => {
+        if (isClosingRef.current) return;
+        const s = sheetRef.current;
+        const b = backdropRef.current;
+        if (s) {
+          s.style.transition = `transform 280ms ${EASE_OUT_EXPO}`;
+          s.style.transform = 'translate3d(0, 0, 0)';
+        }
+        if (b) {
+          b.style.transition = `opacity 200ms ease-out`;
+          b.style.opacity = '1';
+        }
+      });
+    });
+
+    return () => {
+      clearTimers();
+    };
+  }, [rendered, open, clearTimers]);
+
+  // Body scroll lock, Escape & Android hardware back button
+  useEffect(() => {
+    if (!rendered) return;
     lockBodyScroll();
     const marker = `__drawer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     sheetMarkerStack.push(marker);
@@ -141,21 +249,17 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
       if (Date.now() - mountedAt < 120) return;
       if (sheetMarkerStack[sheetMarkerStack.length - 1] !== marker) return;
       closedByPop = true;
-      onCloseRef.current();
+      startDismissTransition();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && sheetMarkerStack[sheetMarkerStack.length - 1] === marker) {
-        onCloseRef.current();
+        startDismissTransition();
       }
     };
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKey);
 
     return () => {
-      clearPendingCloseTimer();
-      dragRef.current.active = false;
-      dragRef.current.draggingSheet = false;
-      resetVisualsImmediately();
       unlockBodyScroll();
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKey);
@@ -173,7 +277,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
         }
       }
     };
-  }, [open, clearPendingCloseTimer, resetVisualsImmediately]);
+  }, [rendered, startDismissTransition]);
 
   const applyDragTransform = (rawDy: number) => {
     const sheet = sheetRef.current;
@@ -193,7 +297,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
 
   const beginTouch = (e: React.TouchEvent<HTMLDivElement>, fromHeader: boolean) => {
     e.stopPropagation();
-    if (e.touches.length !== 1) return;
+    if (isClosingRef.current || e.touches.length !== 1) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(DRAG_IGNORE_SELECTOR)) {
       dragRef.current.active = false;
@@ -208,7 +312,6 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
       draggingSheet: fromHeader,
       startX: touch.clientX,
       startY: touch.clientY,
-      startTime: now,
       lastY: touch.clientY,
       lastTime: now,
       velocityY: 0,
@@ -218,7 +321,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const d = dragRef.current;
-    if (!d.active || e.touches.length !== 1) return;
+    if (!d.active || isClosingRef.current || e.touches.length !== 1) return;
     const touch = e.touches[0];
     const dx = touch.clientX - d.startX;
     const dy = touch.clientY - d.startY;
@@ -229,9 +332,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
     d.lastTime = now;
 
     if (!d.decided) {
-      // Wait for small movement to decide axis / scroll vs dismiss
       if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
-      // Horizontal gesture (e.g. SlidingSegmentedControl or chart scrub) -> NEVER hijack sheet!
       if (Math.abs(dx) >= Math.abs(dy)) {
         d.active = false;
         d.decided = true;
@@ -242,7 +343,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
       if (dy > 0 && scrollTop <= 1) {
         d.decided = true;
         d.draggingSheet = true;
-        d.startY = touch.clientY; // re-anchor to avoid jump
+        d.startY = touch.clientY; // re-anchor cleanly
       } else {
         d.active = false;
         d.decided = true;
@@ -252,17 +353,15 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
     }
 
     if (!d.draggingSheet) return;
-    // If user drags horizontally far during header touch, ignore
     if (!d.fromHeader && Math.abs(dx) > Math.abs(dy) * 1.4 && dy < 12) return;
 
-    const effectiveDy = touch.clientY - d.startY;
-    applyDragTransform(effectiveDy);
+    applyDragTransform(touch.clientY - d.startY);
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     e.stopPropagation();
     const d = dragRef.current;
-    if (!d.active) return;
+    if (!d.active || isClosingRef.current) return;
     const wasDragging = d.draggingSheet;
     const offset = d.currentOffsetY;
     const vel = d.velocityY;
@@ -272,139 +371,120 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
 
     if (!wasDragging) return;
 
-    const sheet = sheetRef.current;
-    const backdrop = backdropRef.current;
-    const shouldDismiss = offset > DISMISS_DISTANCE_PX || (offset > 36 && vel > DISMISS_VELOCITY_PX_PER_MS);
+    const shouldDismiss =
+      offset > DISMISS_DISTANCE_PX || (offset > 36 && vel > DISMISS_VELOCITY_PX_PER_MS);
 
     if (shouldDismiss) {
-      if (sheet) {
-        sheet.style.transition = `transform 190ms ${SPRING_BACK_EASING}`;
-        sheet.style.transform = 'translate3d(0, 100%, 0)';
-      }
-      if (backdrop) {
-        backdrop.style.transition = 'opacity 190ms ease-out';
-        backdrop.style.opacity = '0';
-      }
-      clearPendingCloseTimer();
-      closeTimerRef.current = window.setTimeout(() => {
-        closeTimerRef.current = null;
-        onCloseRef.current();
-      }, 185);
+      // Seamless single-pass exit straight from current `offset` -> off-screen!
+      startDismissTransition(offset);
     } else {
+      // Spring back cleanly to 0
+      d.currentOffsetY = 0;
+      const sheet = sheetRef.current;
+      const backdrop = backdropRef.current;
       if (sheet) {
-        sheet.style.transition = `transform 260ms ${SPRING_BACK_EASING}`;
+        sheet.style.transition = `transform 240ms ${EASE_OUT_EXPO}`;
         sheet.style.transform = 'translate3d(0, 0, 0)';
       }
       if (backdrop) {
-        backdrop.style.transition = `opacity 240ms ${SPRING_BACK_EASING}`;
+        backdrop.style.transition = `opacity 220ms ${EASE_OUT_EXPO}`;
         backdrop.style.opacity = '1';
       }
     }
   };
 
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || !rendered) return null;
 
   return createPortal(
-    <AnimatePresence>
-      {open && (
+    <div
+      className="fixed inset-0 flex items-end justify-center pointer-events-none"
+      style={{ zIndex }}
+      role="dialog"
+      aria-modal="true"
+      data-no-swipe="true"
+    >
+      <div
+        ref={backdropRef}
+        className="fixed inset-0 bg-black/38 backdrop-blur-[3px] pointer-events-auto"
+        style={{ opacity: 0 }}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.target === e.currentTarget) startDismissTransition();
+        }}
+      />
+      <div
+        ref={sheetRef}
+        className={`relative w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] pointer-events-auto will-change-transform ${
+          fullHeight ? 'max-h-[90vh]' : 'max-h-[85vh]'
+        }`}
+        style={{ zIndex: zIndex + 1, transform: 'translate3d(0, 100%, 0)' }}
+        onClick={(e) => e.stopPropagation()}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+      >
+        {/* Always-draggable top handle + header zone */}
         <div
-          className="fixed inset-0 flex items-end justify-center pointer-events-none"
-          style={{ zIndex }}
-          role="dialog"
-          aria-modal="true"
-          data-no-swipe="true"
+          className="shrink-0 select-none"
+          style={{ touchAction: 'none' }}
+          onTouchStart={(e) => beginTouch(e, true)}
         >
-          <motion.div
-            ref={backdropRef}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0, transitionEnd: { display: 'none', pointerEvents: 'none' } }}
-            transition={{ duration: 0.16 }}
-            className="fixed inset-0 bg-black/38 backdrop-blur-[3px] pointer-events-auto"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.target === e.currentTarget) onCloseRef.current();
-            }}
-          />
-          <motion.div
-            ref={sheetRef}
-            initial={{ y: '100%' }}
-            animate={{ y: 0 }}
-            exit={{ y: '100%', transitionEnd: { display: 'none', pointerEvents: 'none' } }}
-            transition={SPRING_TACTILE}
-            className={`relative w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] pointer-events-auto will-change-transform ${
-              fullHeight ? 'max-h-[90vh]' : 'max-h-[85vh]'
-            }`}
-            style={{ zIndex: zIndex + 1 }}
-            onClick={(e) => e.stopPropagation()}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleTouchEnd}
-            onTouchCancel={handleTouchEnd}
-          >
-            {/* Always-draggable top handle + header zone */}
-            <div
-              className="shrink-0 select-none"
-              style={{ touchAction: 'none' }}
-              onTouchStart={(e) => beginTouch(e, true)}
-            >
-              <div className="flex justify-center pt-2.5 pb-1">
-                <div className="w-10 h-1 rounded-full bg-[#D8D8D2]" />
+          <div className="flex justify-center pt-2.5 pb-1">
+            <div className="w-10 h-1 rounded-full bg-[#D8D8D2]" />
+          </div>
+
+          {(title || subtitle) && (
+            <div className="flex items-start justify-between px-5 pb-3 pt-1 border-b border-black/[0.04]">
+              <div className="min-w-0 pr-2">
+                {title && (
+                  <h3 className="text-[17px] font-bold text-[#111111] tracking-tight truncate">
+                    {title}
+                  </h3>
+                )}
+                {subtitle && (
+                  <p className="text-xs text-[#8A8A86] mt-0.5 truncate">{subtitle}</p>
+                )}
               </div>
-
-              {(title || subtitle) && (
-                <div className="flex items-start justify-between px-5 pb-3 pt-1 border-b border-black/[0.04]">
-                  <div className="min-w-0 pr-2">
-                    {title && (
-                      <h3 className="text-[17px] font-bold text-[#111111] tracking-tight truncate">
-                        {title}
-                      </h3>
-                    )}
-                    {subtitle && (
-                      <p className="text-xs text-[#8A8A86] mt-0.5 truncate">{subtitle}</p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    data-no-sheet-drag="true"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onClose();
-                    }}
-                    className="w-8 h-8 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center shrink-0 active:scale-90 transition-transform"
-                    aria-label="关闭"
-                  >
-                    <X className="w-4 h-4 stroke-[2.2]" />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Body scroll area: pull-down only activates when scrollTop <= 0 */}
-            <div
-              ref={bodyScrollRef}
-              onTouchStart={(e) => beginTouch(e, false)}
-              className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4"
-            >
-              {children}
-            </div>
-
-            {footer ? (
-              <div
-                className="shrink-0 bg-[#FFFFFF] border-t border-[#EAEAE6] px-5 pt-3"
-                style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}
+              <button
+                type="button"
+                data-no-sheet-drag="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startDismissTransition();
+                }}
+                className="w-8 h-8 rounded-full bg-[#ECECE9] text-[#111111] flex items-center justify-center shrink-0 active:scale-90 transition-transform"
+                aria-label="关闭"
               >
-                {footer}
-              </div>
-            ) : (
-              <div
-                className="shrink-0"
-                style={{ height: 'calc(env(safe-area-inset-bottom, 0px) + 10px)' }}
-              />
-            )}
-          </motion.div>
+                <X className="w-4 h-4 stroke-[2.2]" />
+              </button>
+            </div>
+          )}
         </div>
-      )}
-    </AnimatePresence>,
+
+        {/* Body scroll area: pull-down only activates when scrollTop <= 1 */}
+        <div
+          ref={bodyScrollRef}
+          onTouchStart={(e) => beginTouch(e, false)}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4"
+        >
+          {children}
+        </div>
+
+        {footer ? (
+          <div
+            className="shrink-0 bg-[#FFFFFF] border-t border-[#EAEAE6] px-5 pt-3"
+            style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}
+          >
+            {footer}
+          </div>
+        ) : (
+          <div
+            className="shrink-0"
+            style={{ height: 'calc(env(safe-area-inset-bottom, 0px) + 10px)' }}
+          />
+        )}
+      </div>
+    </div>,
     document.body
   );
 };
