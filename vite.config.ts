@@ -56,8 +56,28 @@ const proxyConfig = {
   },
 };
 
+import { execSync } from 'node:child_process';
+
+function readGitShortSha(): string {
+  try {
+    return execSync('git -C /home/antigravity/nasdaq-bao-repo rev-parse --short HEAD', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return 'local';
+  }
+}
+
+const buildTimeLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+
 export default defineConfig({
   plugins: [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify('v10'),
+    __GIT_SHA__: JSON.stringify(readGitShortSha()),
+    __BUILD_TIME__: JSON.stringify(buildTimeLabel),
+  },
   server: {
     host: '0.0.0.0',
     port: 5173,

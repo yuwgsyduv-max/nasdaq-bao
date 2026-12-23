@@ -185,12 +185,11 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
       </header>
 
       <div className="px-4 space-y-4">
-        {/* Explicit error banner when live market or official lsjz NAV fails */}
-        {(marketError || navError) && (
+        {/* Explicit error banner ONLY for official lsjz NAV failures on HoldingsTab (market errors stay on MarketTab) */}
+        {navError && (
           <div className="rounded-[20px] bg-[#FCE8E8] border border-[#EF5B5B]/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
             <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
-              {marketError && <div>{marketError}</div>}
-              {navError && <div>{navError}</div>}
+              <div>{navError}</div>
             </div>
             <button
               type="button"

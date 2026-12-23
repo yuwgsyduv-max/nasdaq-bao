@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { motion } from 'framer-motion';
 import { useFundStore } from './store/useFundStore';
 import { BottomNav, TAB_ORDER } from './components/common/BottomNav';
 import { Toast } from './components/common/Toast';
@@ -8,21 +8,6 @@ import { MarketTab } from './components/market/MarketTab';
 import { ProfitTab } from './components/profit/ProfitTab';
 import { ToolsTab } from './components/tools/ToolsTab';
 import { QuickActionSheet, type QuickActionMode } from './components/holdings/QuickActionSheet';
-
-const SLIDE_VARIANTS = {
-  enter: (direction: number) => ({
-    x: direction >= 0 ? 18 : -18,
-    opacity: 0,
-  }),
-  center: {
-    x: 0,
-    opacity: 1,
-  },
-  exit: (direction: number) => ({
-    x: direction >= 0 ? -14 : 14,
-    opacity: 0,
-  }),
-};
 
 const PAGE_SPRING = {
   duration: 0.14,
@@ -134,23 +119,18 @@ export default function App() {
         onTouchEnd={handleTouchEnd}
         className="relative w-full max-w-[420px] min-h-screen bg-[#F4F4F2] sm:my-4 sm:min-h-[calc(100vh-2rem)] sm:rounded-[36px] sm:border sm:border-black/[0.06] sm:shadow-[0_24px_80px_rgba(17,17,17,0.09)] overflow-x-clip"
       >
-        <AnimatePresence mode="wait" custom={direction} initial={false}>
-          <motion.div
-            key={activeTab}
-            custom={direction}
-            variants={SLIDE_VARIANTS}
-            initial="enter"
-            animate="center"
-            exit="exit"
-            transition={PAGE_SPRING}
-            className="will-change-transform"
-          >
-            {activeTab === 'holdings' && <HoldingsTab onOpenQuickAction={openQuickAction} />}
-            {activeTab === 'profit' && <ProfitTab />}
-            {activeTab === 'market' && <MarketTab onOpenQuickAction={openQuickAction} />}
-            {activeTab === 'tools' && <ToolsTab />}
-          </motion.div>
-        </AnimatePresence>
+        <motion.div
+          key={activeTab}
+          initial={{ opacity: 0.94, x: direction >= 0 ? 10 : -10 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={PAGE_SPRING}
+          className="will-change-transform bg-[#F4F4F2] min-h-screen"
+        >
+          {activeTab === 'holdings' && <HoldingsTab onOpenQuickAction={openQuickAction} />}
+          {activeTab === 'profit' && <ProfitTab />}
+          {activeTab === 'market' && <MarketTab onOpenQuickAction={openQuickAction} />}
+          {activeTab === 'tools' && <ToolsTab />}
+        </motion.div>
 
         {/* Fixed top safe-area frosted mask so scrolling content clears system status bar / punch-hole */}
         <div

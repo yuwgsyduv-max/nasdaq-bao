@@ -248,19 +248,30 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
                 <span>正在拉取真实历史走势...</span>
               </div>
             ) : error ? (
-              <div className="h-[200px] flex flex-col items-center justify-center gap-2.5 text-center px-3">
-                <AlertTriangle className="w-6 h-6 text-[#9E2A2B]" />
-                <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
-                  {error}
+              quote && (quote.id === 'usdcnh' || quote.id === 'au9999' || quote.id === 'xau') ? (
+                <div className="h-[180px] flex flex-col items-center justify-center gap-1.5 text-center px-4">
+                  <div className="text-xs font-bold text-[#111111]">
+                    该品种暂仅支持实时行情快照
+                  </div>
+                  <div className="text-[11px] text-[#8A8A86] leading-snug">
+                    暂无历史 K 线数据源，上方实时点位与今开 / 最高 / 最低均为东财实盘快照。
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadKline(quote, range)}
-                  className="px-4 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-xs font-bold"
-                >
-                  重试拉取
-                </button>
-              </div>
+              ) : (
+                <div className="h-[200px] flex flex-col items-center justify-center gap-2.5 text-center px-3">
+                  <AlertTriangle className="w-6 h-6 text-[#9E2A2B]" />
+                  <div className="text-[11px] font-semibold text-[#9E2A2B] leading-snug">
+                    {error}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadKline(quote, range)}
+                    className="px-4 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-xs font-bold"
+                  >
+                    重试拉取
+                  </button>
+                </div>
+              )
             ) : series && series.points.length > 0 ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-1 text-[10px] text-[#8A8A86] tabular">

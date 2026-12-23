@@ -30,14 +30,36 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
     document.body.style.overflow = 'hidden';
     document.documentElement.style.overflow = 'hidden';
 
+    // Support Android hardware/gesture Back button closing the active drawer first
+    const marker = `__drawer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let closedByPop = false;
+    try {
+      window.history.pushState({ modalMarker: marker }, '');
+    } catch {
+      // Ignore environments where history.pushState is restricted
+    }
+
+    const onPopState = () => {
+      closedByPop = true;
+      onClose();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
+    window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKey);
     return () => {
       document.body.style.overflow = prevBodyOverflow;
       document.documentElement.style.overflow = prevDocOverflow;
+      window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKey);
+      if (!closedByPop && window.history.state?.modalMarker === marker) {
+        try {
+          window.history.back();
+        } catch {
+          // Ignore
+        }
+      }
     };
   }, [open, onClose]);
 

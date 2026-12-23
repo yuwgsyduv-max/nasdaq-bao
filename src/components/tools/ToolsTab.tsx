@@ -814,6 +814,12 @@ export const ToolsTab: React.FC = () => {
             <Trash2 className="w-3.5 h-3.5" /> 清空全部本地数据
           </button>
         </section>
+
+        <div className="pt-2 pb-1 text-center text-[10px] text-[#8A8A86] tabular select-text">
+          基金宝 {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'v10'} ·{' '}
+          {typeof __GIT_SHA__ !== 'undefined' ? __GIT_SHA__ : 'local'} · 构建{' '}
+          {typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__ : ''}
+        </div>
       </div>
 
       {/* Clear All Local Data Confirmation Drawer */}
