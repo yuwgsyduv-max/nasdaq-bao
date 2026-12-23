@@ -19,6 +19,9 @@ import {
   Clock,
   ArrowLeftRight,
   Wifi,
+  ChevronDown,
+  RefreshCw,
+  Scale,
 } from 'lucide-react';
 import { useFundStore } from '../../store/useFundStore';
 import { FUND_PRESETS } from '../../utils/fundCatalog';
@@ -43,7 +46,8 @@ import {
 import { isPlanDueToday } from '../common/BottomNav';
 import { BottomDrawer } from '../common/Modal';
 import { ObsidianToggle, TactileStepper } from '../common/TactileUI';
-import type { ExportPayload, PlanFrequency } from '../../types';
+import { MARKET_META } from '../../utils/marketRules';
+import type { ExportPayload, MarketType, PlanFrequency } from '../../types';
 
 const FREQ_LABELS: Record<PlanFrequency, string> = {
   daily: '每个交易日',
@@ -70,11 +74,14 @@ export const ToolsTab: React.FC = () => {
   const buildExportPayload = useFundStore((s) => s.buildExportPayload);
   const importBackupPayload = useFundStore((s) => s.importBackupPayload);
   const clearAllData = useFundStore((s) => s.clearAllData);
+  const calibrateAllHoldingsNamesAndNavs = useFundStore((s) => s.calibrateAllHoldingsNamesAndNavs);
   const showToast = useFundStore((s) => s.showToast);
 
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearAlsoSettings, setClearAlsoSettings] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [calibratingAll, setCalibratingAll] = useState(false);
   const [llmTesting, setLlmTesting] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [newPlanCode, setNewPlanCode] = useState(FUND_PRESETS[0].code);
@@ -83,7 +90,7 @@ export const ToolsTab: React.FC = () => {
   const [newPlanAmount, setNewPlanAmount] = useState(500);
   const [newPlanFeePct, setNewPlanFeePct] = useState('0.12');
 
-  const [calcTab, setCalcTab] = useState<'topup' | 'breakeven' | 'compound'>('topup');
+  const [calcTab, setCalcTab] = useState<'topup' | 'compound' | 'rebalance' | 'breakeven'>('topup');
   const [calcHoldingId, setCalcHoldingId] = useState(holdings[0]?.id || '');
   const [topUpMode, setTopUpMode] = useState<'amount' | 'target'>('amount');
   const [topUpAmount, setTopUpAmount] = useState(2000);
@@ -93,6 +100,14 @@ export const ToolsTab: React.FC = () => {
   const [sipPeriodsPerYear, setSipPeriodsPerYear] = useState('12');
   const [sipReturnPct, setSipReturnPct] = useState('12');
   const [sipYears, setSipYears] = useState('10');
+  const [targetWeights, setTargetWeights] = useState<Record<MarketType, number>>({
+    qdii_us: 60,
+    qdii_global: 10,
+    a_share: 15,
+    hk: 5,
+    gold: 5,
+    bond: 5,
+  });
 
   const fileImportRef = useRef<HTMLInputElement>(null);
   const todayStr = formatDateISO(new Date());
@@ -144,6 +159,8 @@ export const ToolsTab: React.FC = () => {
     a.download = `nasdaq-bao-backup-${todayStr}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    const nowLabel = `${todayStr} ${new Date().toTimeString().slice(0, 5)}`;
+    updateSettings({ lastBackupAt: nowLabel });
     showToast('已导出 JSON 备份');
   };
 
@@ -333,18 +350,22 @@ export const ToolsTab: React.FC = () => {
 
         {/* Calculators Card */}
         <section className="soft-card rounded-[28px] p-4 space-y-3">
-          <h2 className="text-sm font-bold text-[#111111]">养基实用计算器</h2>
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[#ECECE9]">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#111111]">定投实用工具箱</h2>
+            <span className="text-[10px] text-[#8A8A86]">补仓 / 复利 / 配比</span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-[#ECECE9]">
             {[
               { id: 'topup', label: '补仓摊薄' },
+              { id: 'compound', label: '定投复利' },
+              { id: 'rebalance', label: '再平衡' },
               { id: 'breakeven', label: '回本涨幅' },
-              { id: 'compound', label: '复利测算' },
             ].map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setCalcTab(t.id as typeof calcTab)}
-                className={`py-1.5 rounded-full text-xs font-bold transition-colors ${
+                className={`py-1.5 rounded-full text-[11px] font-bold transition-colors ${
                   calcTab === t.id ? 'bg-[#111111] text-white' : 'text-[#8A8A86]'
                 }`}
               >
@@ -411,28 +432,48 @@ export const ToolsTab: React.FC = () => {
                     </label>
                   )}
 
-                  {topUpResult ? (
-                    <div className="rounded-[20px] bg-[#EAF6C9] p-3.5 grid grid-cols-3 gap-2 text-center">
-                      <div>
-                        <div className="text-[10px] text-[#1D3B0A]/70">补仓金额</div>
-                        <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
-                          ¥{formatCurrency(topUpResult.addAmount)}
+                  {topUpResult && selectedCalcHolding ? (() => {
+                    const costDropPct =
+                      selectedCalcHolding.avgCost > 0
+                        ? (topUpResult.newAvgCost - selectedCalcHolding.avgCost) / selectedCalcHolding.avgCost
+                        : 0;
+                    const neededGainPct =
+                      selectedCalcHolding.latestNav > 0 && topUpResult.newAvgCost > selectedCalcHolding.latestNav
+                        ? ((topUpResult.newAvgCost - selectedCalcHolding.latestNav) / selectedCalcHolding.latestNav) * 100
+                        : 0;
+                    return (
+                      <div className="rounded-[20px] bg-[#EAF6C9] p-3.5 space-y-2">
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div>
+                            <div className="text-[10px] text-[#1D3B0A]/70">补仓金额</div>
+                            <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                              ¥{formatCurrency(topUpResult.addAmount)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-[#1D3B0A]/70">新均价</div>
+                            <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
+                              {formatNav(topUpResult.newAvgCost)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-[#1D3B0A]/70">新收益率</div>
+                            <div className="text-xs font-extrabold tabular mt-0.5" style={getTrendStyle(topUpResult.newReturnPct)}>
+                              {formatPercent(topUpResult.newReturnPct)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="pt-2 border-t border-[#1D3B0A]/10 flex items-center justify-between text-[10px] text-[#1D3B0A] tabular">
+                          <span>成本变动：{formatPercent(costDropPct)}</span>
+                          <span>
+                            {neededGainPct > 0.01
+                              ? `距回本还需 +${neededGainPct.toFixed(2)}%`
+                              : '当前已处于盈利/回本区'}
+                          </span>
                         </div>
                       </div>
-                      <div>
-                        <div className="text-[10px] text-[#1D3B0A]/70">新均价</div>
-                        <div className="text-xs font-extrabold text-[#1D3B0A] tabular mt-0.5">
-                          {formatNav(topUpResult.newAvgCost)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] text-[#1D3B0A]/70">新收益率</div>
-                        <div className="text-xs font-extrabold tabular mt-0.5" style={getTrendStyle(topUpResult.newReturnPct)}>
-                          {formatPercent(topUpResult.newReturnPct)}
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
+                    );
+                  })() : (
                     <div className="rounded-[16px] bg-[#FCE89C] text-[#5C4406] text-[11px] px-3 py-2">
                       目标均价需介于「当前均价」与「最新净值」之间
                     </div>
@@ -441,6 +482,92 @@ export const ToolsTab: React.FC = () => {
               )}
             </div>
           )}
+
+          {calcTab === 'rebalance' && (() => {
+            const totalMv = holdings.reduce((acc, h) => acc + Math.max(0, h.shares * h.latestNav), 0);
+            const cats: MarketType[] = ['qdii_us', 'qdii_global', 'a_share', 'hk', 'gold', 'bond'];
+            const totalTarget = cats.reduce((acc, c) => acc + (Number(targetWeights[c]) || 0), 0);
+            return (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-[10.5px] text-[#8A8A86] px-1">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#111111]">
+                    <Scale className="w-3.5 h-3.5" /> 目标权重 vs 实际持仓
+                  </span>
+                  <span className={Math.abs(totalTarget - 100) < 0.01 ? 'text-[#1D3B0A] font-bold' : 'text-[#9E2A2B] font-bold'}>
+                    权重合计 {totalTarget.toFixed(0)}%
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {cats.map((cat) => {
+                    const actualVal = holdings
+                      .filter((h) => h.marketType === cat)
+                      .reduce((acc, h) => acc + Math.max(0, h.shares * h.latestNav), 0);
+                    const actualPct = totalMv > 0 ? (actualVal / totalMv) * 100 : 0;
+                    const targetPct = Number(targetWeights[cat]) || 0;
+                    const targetVal = totalMv * (targetPct / 100);
+                    const diffVal = targetVal - actualVal; // >0 means under-allocated (need buy)
+                    return (
+                      <div key={cat} className="rounded-[16px] bg-[#F4F4F2] px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: MARKET_META[cat].color }}
+                            />
+                            <span className="text-[11px] font-bold text-[#111111]">
+                              {MARKET_META[cat].shortLabel}
+                            </span>
+                            <span className="text-[10px] text-[#8A8A86] tabular">
+                              实际 {actualPct.toFixed(1)}%
+                            </span>
+                          </div>
+                          {totalMv > 0 && (
+                            <div
+                              className={`text-[9.5px] font-semibold tabular mt-0.5 ${
+                                Math.abs(diffVal) < 5
+                                  ? 'text-[#8A8A86]'
+                                  : diffVal > 0
+                                    ? 'text-[#1B683A]'
+                                    : 'text-[#B32626]'
+                              }`}
+                            >
+                              {Math.abs(diffVal) < 5
+                                ? '基本均衡'
+                                : diffVal > 0
+                                  ? `低配 · 建议加仓 ¥${diffVal.toFixed(0)}`
+                                  : `超配 · 超出 ¥${Math.abs(diffVal).toFixed(0)}`}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[9.5px] text-[#8A8A86]">目标</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={targetWeights[cat]}
+                            onChange={(e) =>
+                              setTargetWeights((prev) => ({
+                                ...prev,
+                                [cat]: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                              }))
+                            }
+                            className="w-12 rounded-lg bg-white px-1.5 py-1 text-right text-[11px] font-bold text-[#111111] tabular focus:outline-none"
+                          />
+                          <span className="text-[10px] text-[#8A8A86]">%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {totalMv === 0 && (
+                  <div className="text-[10px] text-center text-[#8A8A86] pt-1">
+                    添加持仓后自动计算超配/低配金额
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {calcTab === 'breakeven' && (
             <div className="space-y-3">
@@ -585,7 +712,14 @@ export const ToolsTab: React.FC = () => {
 
         {/* Settings & Data Backup Card */}
         <section className="soft-card rounded-[28px] p-4 space-y-3">
-          <h2 className="text-sm font-bold text-[#111111]">偏好与数据备份</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#111111]">偏好与数据备份</h2>
+            {settings.lastBackupAt && (
+              <span className="text-[10px] text-[#8A8A86] tabular">
+                上次备份 {settings.lastBackupAt}
+              </span>
+            )}
+          </div>
 
           <div className="rounded-[20px] bg-[#F4F4F2] px-4 py-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -604,179 +738,41 @@ export const ToolsTab: React.FC = () => {
             />
           </div>
 
-          <div className="rounded-[22px] bg-[#F4F4F2] p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <span className="text-[11px] font-bold text-[#111111] block">
-                  免费纯文本模型解析配置
-                </span>
-                <span className="text-[9.5px] text-[#8A8A86]">
-                  仅上传 ML Kit 提取的坐标文本，不上传任何图片
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={llmTesting}
-                onClick={async () => {
-                  setLlmTesting(true);
-                  setLlmTestResult(null);
-                  try {
-                    const res = await testTextLlmConnectivity({
-                      baseUrl: settings.textLlmBaseUrl || '',
-                      apiKey: settings.textLlmApiKey || '',
-                      model: settings.textLlmModel || '',
-                    });
-                    setLlmTestResult({
-                      ok: true,
-                      msg: `连通成功 (${res.latencyMs}ms) · 回复: ${res.reply}`,
-                    });
-                  } catch (err) {
-                    setLlmTestResult({
-                      ok: false,
-                      msg: err instanceof Error ? err.message : '测试失败',
-                    });
-                  } finally {
-                    setLlmTesting(false);
-                  }
-                }}
-                className="shrink-0 px-2.5 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10px] font-bold flex items-center gap-1 disabled:opacity-50"
-              >
-                <Wifi className="w-3 h-3" />
-                {llmTesting ? '测试中...' : '测试连通性'}
-              </button>
+          <div className="rounded-[20px] bg-[#F4F4F2] px-4 py-2.5 flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-[#111111]">默认记账账户</div>
+              <div className="text-[10px] text-[#8A8A86]">新增定投或截图导入默认归属</div>
             </div>
-
-            {/* One-click free presets */}
-            <div className="grid grid-cols-3 gap-1.5">
-              {TEXT_LLM_PRESETS.map((preset) => {
-                const active = (settings.textLlmPreset || 'zhipu') === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      setLlmTestResult(null);
-                      const patch: {
-                        textLlmPreset: TextLlmPresetId;
-                        textLlmBaseUrl?: string;
-                        textLlmModel?: string;
-                      } = { textLlmPreset: preset.id };
-                      if (preset.id !== 'custom') {
-                        patch.textLlmBaseUrl = preset.baseUrl;
-                        patch.textLlmModel = preset.defaultModel;
-                      }
-                      updateSettings(patch);
-                    }}
-                    className={`rounded-[14px] py-2 px-2 text-center transition-colors border ${
-                      active
-                        ? 'bg-[#111111] text-white border-[#111111]'
-                        : 'bg-white text-[#111111] border-black/[0.05]'
-                    }`}
-                  >
-                    <div className="text-[10.5px] font-bold leading-tight">
-                      {preset.label}
-                      {preset.badge && (
-                        <span
-                          className={`ml-1 text-[8.5px] px-1 py-[0.5px] rounded-full ${
-                            active ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#EAF6C9] text-[#1D3B0A]'
-                          }`}
-                        >
-                          {preset.badge}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Quick model switcher for active preset */}
-            {(() => {
-              const activePreset = TEXT_LLM_PRESETS.find(
-                (p) => p.id === (settings.textLlmPreset || 'zhipu')
-              );
-              if (!activePreset || !activePreset.altModels?.length) return null;
-              const allModels = [activePreset.defaultModel, ...activePreset.altModels];
-              return (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[9.5px] text-[#8A8A86]">快捷模型：</span>
-                  {allModels.map((m) => {
-                    const selected = (settings.textLlmModel || activePreset.defaultModel) === m;
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => updateSettings({ textLlmModel: m })}
-                        className={`px-2 py-0.5 rounded-full text-[9.5px] font-mono font-semibold ${
-                          selected ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-white text-[#555550]'
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-
-            <label className="rounded-[14px] bg-white px-3 py-2 block">
-              <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
-                API Base URL
-              </span>
-              <input
-                type="url"
-                value={settings.textLlmBaseUrl || ''}
-                onChange={(e) => updateSettings({ textLlmBaseUrl: e.target.value })}
-                placeholder="https://open.bigmodel.cn/api/paas/v4"
-                className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
-              />
-            </label>
-
-            <div className="grid grid-cols-2 gap-2">
-              <label className="rounded-[14px] bg-white px-3 py-2 block">
-                <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
-                  API Key
-                </span>
-                <input
-                  type="password"
-                  value={settings.textLlmApiKey || ''}
-                  onChange={(e) => updateSettings({ textLlmApiKey: e.target.value })}
-                  placeholder="粘贴你的免费 Key"
-                  autoComplete="off"
-                  className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
-                />
-              </label>
-
-              <label className="rounded-[14px] bg-white px-3 py-2 block">
-                <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
-                  模型名 (Model)
-                </span>
-                <input
-                  type="text"
-                  value={settings.textLlmModel || ''}
-                  onChange={(e) => updateSettings({ textLlmModel: e.target.value })}
-                  placeholder="glm-4.5-flash"
-                  className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
-                />
-              </label>
-            </div>
-
-            {llmTestResult && (
-              <div
-                className={`rounded-[12px] px-3 py-2 text-[10.5px] font-semibold leading-snug ${
-                  llmTestResult.ok
-                    ? 'bg-[#EAF6C9] text-[#1D3B0A]'
-                    : 'bg-[#FCE8E8] text-[#9E2A2B]'
-                }`}
-              >
-                {llmTestResult.msg}
-              </div>
-            )}
-
-            <div className="text-[9.5px] text-[#8A8A86] leading-snug">
-              仅保存在本机 LocalStorage；真机 APK 走原生 HTTPS 直连（temperature=0，超时 25 秒）。未填 Key 时也可在导入弹窗一键复制坐标文本 + Prompt 手动粘贴 JSON。
-            </div>
+            <select
+              value={settings.defaultAccountId || accounts[0]?.id || 'alipay'}
+              onChange={(e) => updateSettings({ defaultAccountId: e.target.value })}
+              className="px-3 py-1.5 rounded-full bg-white text-xs font-bold text-[#111111] focus:outline-none"
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
           </div>
+
+          {/* Batch calibrate official fund names & DWJZ NAVs */}
+          <button
+            type="button"
+            disabled={calibratingAll}
+            onClick={async () => {
+              setCalibratingAll(true);
+              try {
+                await calibrateAllHoldingsNamesAndNavs();
+              } finally {
+                setCalibratingAll(false);
+              }
+            }}
+            className="w-full py-3 rounded-full bg-[#111111] text-[#C7E96E] text-xs font-bold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform disabled:opacity-55"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${calibratingAll ? 'animate-spin' : ''}`} />
+            {calibratingAll ? '正在校准全部基金名称与净值...' : '一键校准全量基金名称与净值'}
+          </button>
 
           <div className="grid grid-cols-3 gap-2">
             <button
@@ -815,8 +811,171 @@ export const ToolsTab: React.FC = () => {
           </button>
         </section>
 
-        <div className="pt-2 pb-1 text-center text-[10px] text-[#8A8A86] tabular select-text">
-          基金宝 {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'v10'} ·{' '}
+        {/* Collapsed Advanced Settings (hidden by default so ToolsTab stays ultra-clean) */}
+        <section className="soft-card rounded-[24px] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="w-full px-4 py-3 flex items-center justify-between text-left"
+          >
+            <div>
+              <div className="text-xs font-bold text-[#111111]">高级设置</div>
+              <div className="text-[10px] text-[#8A8A86]">可选云端纯文本解析接口（默认离线无需配置）</div>
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-[#8A8A86] transition-transform ${
+                advancedOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {advancedOpen && (
+            <div className="px-4 pb-4 pt-1 border-t border-[#EAEAE6]">
+              <div className="rounded-[20px] bg-[#F4F4F2] p-3.5 space-y-2.5 mt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-bold text-[#111111] block">
+                      纯文本模型解析配置（可选）
+                    </span>
+                    <span className="text-[9.5px] text-[#8A8A86]">
+                      仅上传 ML Kit 提取的坐标文本，不上传任何图片
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={llmTesting}
+                    onClick={async () => {
+                      setLlmTesting(true);
+                      setLlmTestResult(null);
+                      try {
+                        const res = await testTextLlmConnectivity({
+                          baseUrl: settings.textLlmBaseUrl || '',
+                          apiKey: settings.textLlmApiKey || '',
+                          model: settings.textLlmModel || '',
+                        });
+                        setLlmTestResult({
+                          ok: true,
+                          msg: `连通成功 (${res.latencyMs}ms) · 回复: ${res.reply}`,
+                        });
+                      } catch (err) {
+                        setLlmTestResult({
+                          ok: false,
+                          msg: err instanceof Error ? err.message : '测试失败',
+                        });
+                      } finally {
+                        setLlmTesting(false);
+                      }
+                    }}
+                    className="shrink-0 px-2.5 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10px] font-bold flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Wifi className="w-3 h-3" />
+                    {llmTesting ? '测试中...' : '测试连通性'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {TEXT_LLM_PRESETS.map((preset) => {
+                    const active = (settings.textLlmPreset || 'zhipu') === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setLlmTestResult(null);
+                          const patch: {
+                            textLlmPreset: TextLlmPresetId;
+                            textLlmBaseUrl?: string;
+                            textLlmModel?: string;
+                          } = { textLlmPreset: preset.id };
+                          if (preset.id !== 'custom') {
+                            patch.textLlmBaseUrl = preset.baseUrl;
+                            patch.textLlmModel = preset.defaultModel;
+                          }
+                          updateSettings(patch);
+                        }}
+                        className={`rounded-[14px] py-2 px-2 text-center transition-colors border ${
+                          active
+                            ? 'bg-[#111111] text-white border-[#111111]'
+                            : 'bg-white text-[#111111] border-black/[0.05]'
+                        }`}
+                      >
+                        <div className="text-[10.5px] font-bold leading-tight">
+                          {preset.label}
+                          {preset.badge && (
+                            <span
+                              className={`ml-1 text-[8.5px] px-1 py-[0.5px] rounded-full ${
+                                active ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#EAF6C9] text-[#1D3B0A]'
+                              }`}
+                            >
+                              {preset.badge}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="rounded-[14px] bg-white px-3 py-2 block">
+                  <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                    API Base URL
+                  </span>
+                  <input
+                    type="url"
+                    value={settings.textLlmBaseUrl || ''}
+                    onChange={(e) => updateSettings({ textLlmBaseUrl: e.target.value })}
+                    placeholder="https://open.bigmodel.cn/api/paas/v4"
+                    className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="rounded-[14px] bg-white px-3 py-2 block">
+                    <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                      API Key
+                    </span>
+                    <input
+                      type="password"
+                      value={settings.textLlmApiKey || ''}
+                      onChange={(e) => updateSettings({ textLlmApiKey: e.target.value })}
+                      placeholder="粘贴你的 Key"
+                      autoComplete="off"
+                      className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+                    />
+                  </label>
+
+                  <label className="rounded-[14px] bg-white px-3 py-2 block">
+                    <span className="text-[9.5px] font-semibold text-[#8A8A86] block mb-0.5">
+                      模型名 (Model)
+                    </span>
+                    <input
+                      type="text"
+                      value={settings.textLlmModel || ''}
+                      onChange={(e) => updateSettings({ textLlmModel: e.target.value })}
+                      placeholder="glm-4.5-flash"
+                      className="w-full bg-transparent text-[11px] text-[#111111] placeholder:text-[#B0B0AA] focus:outline-none font-mono"
+                    />
+                  </label>
+                </div>
+
+                {llmTestResult && (
+                  <div
+                    className={`rounded-[12px] px-3 py-2 text-[10.5px] font-semibold leading-snug ${
+                      llmTestResult.ok
+                        ? 'bg-[#EAF6C9] text-[#1D3B0A]'
+                        : 'bg-[#FCE8E8] text-[#9E2A2B]'
+                    }`}
+                  >
+                    {llmTestResult.msg}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        <div className="pt-1 pb-1 text-center text-[10px] text-[#8A8A86] tabular select-text">
+          基金宝 {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'v12'} ·{' '}
           {typeof __GIT_SHA__ !== 'undefined' ? __GIT_SHA__ : 'local'} · 构建{' '}
           {typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__ : ''}
         </div>

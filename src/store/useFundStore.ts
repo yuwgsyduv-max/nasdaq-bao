@@ -34,6 +34,7 @@ import {
   fetchLatestMarketSnapshot,
   fetchOfficialFundNav,
   getLatestWeekdayISO,
+  searchFundsEastmoney,
   type FundSearchResult,
 } from '../services/marketApi';
 import { formatShortTime } from '../utils/format';
@@ -124,6 +125,8 @@ interface FundStoreState {
   }) => void;
   modifyHolding: (params: {
     holdingId: string;
+    fundCode?: string;
+    fundName?: string;
     shares: number;
     avgCost: number;
     latestNav: number;
@@ -133,6 +136,7 @@ interface FundStoreState {
     purchaseLimitText?: string;
     defaultFeeRate?: number;
   }) => void;
+  calibrateAllHoldingsNamesAndNavs: () => Promise<{ updatedCount: number; failedCount: number }>;
   deleteHolding: (holdingId: string) => void;
   confirmPendingTransaction: (txId: string, confirmNav: number) => void;
   deleteTransaction: (txId: string) => void;
@@ -849,17 +853,21 @@ export const useFundStore = create<FundStoreState>()(
         get().showToast(`减仓成功，落袋盈亏 ${sellResult.realizedProfit >= 0 ? '+' : ''}${sellResult.realizedProfit.toFixed(2)}`);
       },
 
-      modifyHolding: ({ holdingId, shares, avgCost, latestNav, yesterdayNav, marketType, navDate, purchaseLimitText, defaultFeeRate }) => {
+      modifyHolding: ({ holdingId, fundCode, fundName, shares, avgCost, latestNav, yesterdayNav, marketType, navDate, purchaseLimitText, defaultFeeRate }) => {
         const safeShares = Math.max(0, roundTo(shares, 4));
         const safeAvg = Math.max(0, roundTo(avgCost, 4));
         const safeNav = Math.max(0.0001, roundTo(latestNav, 4));
         const safeCostBasis = roundTo(safeShares * safeAvg, 2);
+        const cleanCode = fundCode?.trim();
+        const cleanName = fundName?.trim();
 
         set((s) => ({
           holdings: s.holdings.map((h) =>
             h.id === holdingId
               ? {
                   ...h,
+                  fundCode: cleanCode && /^\d{6}$/.test(cleanCode) ? cleanCode : h.fundCode,
+                  fundName: cleanName ? cleanName : h.fundName,
                   shares: safeShares,
                   avgCost: safeAvg,
                   costBasis: safeCostBasis,
@@ -874,6 +882,75 @@ export const useFundStore = create<FundStoreState>()(
           ),
         }));
         get().showToast('持仓信息已更新');
+      },
+
+      calibrateAllHoldingsNamesAndNavs: async () => {
+        const targets = get().holdings.filter((h) => /^\d{6}$/.test(h.fundCode));
+        if (targets.length === 0) {
+          get().showToast('当前无有效 6 位代码的持仓可校准', 'info');
+          return { updatedCount: 0, failedCount: 0 };
+        }
+        const uniqueCodes = Array.from(new Set(targets.map((h) => h.fundCode)));
+        const resolvedMap = new Map<
+          string,
+          { name?: string; marketType?: MarketType; unitNav?: number; prevUnitNav?: number; navDate?: string }
+        >();
+        let failedCount = 0;
+
+        await Promise.allSettled(
+          uniqueCodes.map(async (code) => {
+            const entry: { name?: string; marketType?: MarketType; unitNav?: number; prevUnitNav?: number; navDate?: string } = {};
+            const [searchRes, navRes] = await Promise.allSettled([
+              searchFundsEastmoney(code, 5500),
+              fetchOfficialFundNav(code),
+            ]);
+            if (searchRes.status === 'fulfilled') {
+              const exact = searchRes.value.results.find((r) => r.code === code);
+              if (exact?.name) {
+                entry.name = exact.name;
+                entry.marketType = exact.marketType || inferMarketType(exact.name, code);
+              }
+            }
+            if (navRes.status === 'fulfilled' && navRes.value.unitNav > 0) {
+              entry.unitNav = navRes.value.unitNav;
+              entry.prevUnitNav = navRes.value.prevUnitNav;
+              entry.navDate = navRes.value.navDate;
+            }
+            if (entry.name || entry.unitNav) {
+              resolvedMap.set(code, entry);
+            } else {
+              failedCount += 1;
+            }
+          })
+        );
+
+        let updatedCount = 0;
+        set((s) => ({
+          holdings: s.holdings.map((h) => {
+            const info = resolvedMap.get(h.fundCode);
+            if (!info) return h;
+            updatedCount += 1;
+            return {
+              ...h,
+              fundName: info.name || h.fundName,
+              marketType: info.marketType || h.marketType,
+              latestNav: info.unitNav && info.unitNav > 0 ? info.unitNav : h.latestNav,
+              yesterdayNav: info.prevUnitNav && info.prevUnitNav > 0 ? info.prevUnitNav : h.yesterdayNav,
+              navDate: info.navDate || h.navDate,
+              navStatus: info.unitNav ? 'updated' : h.navStatus,
+              navSource: info.unitNav ? 'lsjz' : h.navSource,
+              navError: undefined,
+              navUpdatedAt: info.navDate ? `${info.navDate} 官方校准` : h.navUpdatedAt,
+            };
+          }),
+        }));
+
+        if (failedCount > 0) {
+          get().showToast(`已校准 ${updatedCount} 只持仓，${failedCount} 只失败请重试`, 'info');
+        } else {
+          get().showToast(`已一键校准全部 ${updatedCount} 只持仓的官方名称与净值`);
+        }
+        return { updatedCount, failedCount };
       },
 
       deleteHolding: (holdingId) => {

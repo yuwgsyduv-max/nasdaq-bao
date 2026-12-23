@@ -20,10 +20,16 @@ import {
   Plus,
   Loader2,
   RefreshCw,
+  Search,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { useFundStore } from '../../store/useFundStore';
-import { fetchFundNavHistory, type FundNavHistoryPoint } from '../../services/marketApi';
+import {
+  fetchFundNavHistory,
+  fetchOfficialFundNav,
+  searchFundsEastmoney,
+  type FundNavHistoryPoint,
+} from '../../services/marketApi';
 import { computeHoldingMetrics, formatDateISO } from '../../utils/finance';
 import {
   formatCurrency,
@@ -61,11 +67,16 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   const deleteTransaction = useFundStore((s) => s.deleteTransaction);
 
   const [panel, setPanel] = useState<'overview' | 'edit' | 'txs'>('overview');
+  const [editFundCode, setEditFundCode] = useState('');
+  const [editFundName, setEditFundName] = useState('');
   const [editShares, setEditShares] = useState('');
   const [editAvgCost, setEditAvgCost] = useState('');
   const [editLatestNav, setEditLatestNav] = useState('');
   const [editYesterdayNav, setEditYesterdayNav] = useState('');
   const [editMarketType, setEditMarketType] = useState<MarketType>('a_share');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupMsg, setLookupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastLookedUpRef = React.useRef<string>('');
   const [navHistory, setNavHistory] = useState<FundNavHistoryPoint[]>([]);
   const [navHistoryLoading, setNavHistoryLoading] = useState(false);
   const [navHistoryError, setNavHistoryError] = useState<string | null>(null);
@@ -104,12 +115,76 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       return;
     }
     setPanel('overview');
+    setEditFundCode(holding.fundCode);
+    setEditFundName(holding.fundName);
     setEditShares(holding.shares.toFixed(4));
     setEditAvgCost(holding.avgCost.toFixed(4));
     setEditLatestNav(holding.latestNav.toFixed(4));
     setEditYesterdayNav(holding.yesterdayNav.toFixed(4));
     setEditMarketType(holding.marketType);
+    setLookupMsg(null);
+    lastLookedUpRef.current = holding.fundCode;
   }, [holding, watchlistFund]);
+
+  const lookupByCode = React.useCallback(async (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setLookupMsg({ ok: false, text: '请输入 6 位数字基金代码' });
+      return;
+    }
+    setLookupLoading(true);
+    setLookupMsg(null);
+    lastLookedUpRef.current = code;
+    try {
+      const [searchRes, navRes] = await Promise.allSettled([
+        searchFundsEastmoney(code, 5500),
+        fetchOfficialFundNav(code),
+      ]);
+      let foundName = '';
+      let foundMarket: MarketType | null = null;
+      if (searchRes.status === 'fulfilled') {
+        const exact = searchRes.value.results.find((r) => r.code === code);
+        if (exact?.name) {
+          foundName = exact.name;
+          foundMarket = exact.marketType;
+        }
+      }
+      if (foundName) {
+        setEditFundName(foundName);
+      }
+      if (foundMarket) {
+        setEditMarketType(foundMarket);
+      }
+      if (navRes.status === 'fulfilled' && navRes.value.unitNav > 0) {
+        setEditLatestNav(navRes.value.unitNav.toFixed(4));
+        if (navRes.value.prevUnitNav > 0) {
+          setEditYesterdayNav(navRes.value.prevUnitNav.toFixed(4));
+        }
+      }
+      if (foundName) {
+        setLookupMsg({ ok: true, text: `已识别官方名称：${foundName}` });
+      } else if (navRes.status === 'fulfilled') {
+        setLookupMsg({ ok: true, text: `已同步净值 ${navRes.value.unitNav.toFixed(4)}（未匹配名称，可手动输入）` });
+      } else {
+        setLookupMsg({ ok: false, text: `未查到 ${code}，请核对代码或手动填写名称` });
+      }
+    } catch (err) {
+      setLookupMsg({ ok: false, text: err instanceof Error ? err.message : '查询失败，请重试' });
+    } finally {
+      setLookupLoading(false);
+    }
+  }, []);
+
+  // 400ms debounced auto-lookup when user edits fund code to a new 6-digit code
+  React.useEffect(() => {
+    if (panel !== 'edit') return;
+    const code = editFundCode.trim();
+    if (!/^\d{6}$/.test(code) || code === lastLookedUpRef.current) return;
+    const t = window.setTimeout(() => {
+      void lookupByCode(code);
+    }, 400);
+    return () => window.clearTimeout(t);
+  }, [panel, editFundCode, lookupByCode]);
 
   const activeFundCode = subjectFund?.fundCode || '';
   React.useEffect(() => {
@@ -164,6 +239,24 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       isBuy: txByDate.has(pt.date),
     }));
   }, [subjectFund, navHistory, fundTxs]);
+
+  // Always include holding.avgCost inside Y-axis bounds so dashed cost line is never clipped
+  const chartYDomain = useMemo<[number, number] | ['auto', 'auto']>(() => {
+    if (chartData.length === 0) return ['auto', 'auto'];
+    let min = Infinity;
+    let max = -Infinity;
+    for (const d of chartData) {
+      if (d.nav < min) min = d.nav;
+      if (d.nav > max) max = d.nav;
+    }
+    if (holding && holding.avgCost > 0 && Number.isFinite(holding.avgCost)) {
+      if (holding.avgCost < min) min = holding.avgCost;
+      if (holding.avgCost > max) max = holding.avgCost;
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return ['auto', 'auto'];
+    const pad = Math.max((max - min) * 0.1, min * 0.005);
+    return [Math.max(0, min - pad), max + pad];
+  }, [chartData, holding]);
 
   const _unusedDailyHistoryRef = dailyHistory.length;
   void _unusedDailyHistoryRef;
@@ -384,7 +477,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                     minTickGap={22}
                   />
                   <YAxis
-                    domain={['auto', 'auto']}
+                    domain={chartYDomain}
                     tick={{ fontSize: 10, fill: '#8A8A86' }}
                     axisLine={false}
                     tickLine={false}
@@ -474,6 +567,8 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
             e.preventDefault();
             modifyHolding({
               holdingId: holding.id,
+              fundCode: editFundCode,
+              fundName: editFundName,
               shares: parseFloat(editShares) || 0,
               avgCost: parseFloat(editAvgCost) || 0,
               latestNav: parseFloat(editLatestNav) || holding.latestNav,
@@ -484,6 +579,58 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
           }}
           className="space-y-3"
         >
+          <div className="space-y-2">
+            <div className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <span className="text-[10px] text-[#8A8A86] block">基金代码（6位自动识别官方名与净值）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={editFundCode}
+                  onChange={(e) => setEditFundCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onBlur={() => {
+                    if (/^\d{6}$/.test(editFundCode.trim()) && editFundCode.trim() !== lastLookedUpRef.current) {
+                      void lookupByCode(editFundCode.trim());
+                    }
+                  }}
+                  placeholder="如 017641"
+                  className="w-full bg-transparent text-sm font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={lookupLoading}
+                onClick={() => void lookupByCode(editFundCode)}
+                className="shrink-0 px-3 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                {lookupLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
+                查名称
+              </button>
+            </div>
+
+            {lookupMsg && (
+              <div
+                className={`rounded-[12px] px-3 py-1.5 text-[10.5px] font-semibold ${
+                  lookupMsg.ok ? 'bg-[#EAF6C9] text-[#1D3B0A]' : 'bg-[#FCE8E8] text-[#9E2A2B]'
+                }`}
+              >
+                {lookupMsg.text}
+              </div>
+            )}
+
+            <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 block">
+              <span className="text-[10px] text-[#8A8A86] block">基金名称（可手动修改）</span>
+              <input
+                type="text"
+                value={editFundName}
+                onChange={(e) => setEditFundName(e.target.value)}
+                placeholder="输入或自动识别官方基金名称"
+                className="w-full bg-transparent text-sm font-bold text-[#111111] mt-0.5 focus:outline-none"
+              />
+            </label>
+          </div>
+
           <label className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 block">
             <span className="text-[10px] text-[#8A8A86] block">市场分类 (影响确认规则与资产占比)</span>
             <select
@@ -492,6 +639,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
               className="w-full bg-transparent text-sm font-bold text-[#111111] mt-0.5 focus:outline-none"
             >
               <option value="qdii_us">美股/QDII（T+1确认）</option>
+              <option value="qdii_global">海外/全球QDII（T+1确认）</option>
               <option value="a_share">A股（T日确认）</option>
               <option value="hk">港股（T+1确认）</option>
               <option value="gold">黄金（T日确认）</option>

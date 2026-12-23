@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Cpu,
   Copy,
+  Loader2,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
@@ -25,6 +26,7 @@ import {
   OfflineOcrBatchError,
   recognizeHoldingsOfflineBatch,
 } from '../../services/ocrService';
+import { fetchOfficialFundNav, searchFundsEastmoney } from '../../services/marketApi';
 import { cleanAndParseLlmJson } from '../../services/ocrTextLlmService';
 import { getExpectedConfirmDate, inferMarketType, MARKET_META } from '../../utils/marketRules';
 import type { MarketType, OcrParsedItem } from '../../types';
@@ -91,9 +93,71 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const [showPromptJson, setShowPromptJson] = useState(false);
   const [rawJsonInput, setRawJsonInput] = useState('');
 
+  // Buy-mode 6-digit fund code lookup state
+  const [buyLookupLoading, setBuyLookupLoading] = useState(false);
+  const [buyLookupMsg, setBuyLookupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastBuyCodeRef = useRef('');
+
+  const lookupBuyFundByCode = React.useCallback(async (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setBuyLookupMsg({ ok: false, text: '请输入 6 位数字基金代码' });
+      return;
+    }
+    setBuyLookupLoading(true);
+    setBuyLookupMsg(null);
+    lastBuyCodeRef.current = code;
+    try {
+      const [searchRes, navRes] = await Promise.allSettled([
+        searchFundsEastmoney(code, 5500),
+        fetchOfficialFundNav(code),
+      ]);
+      let foundName = '';
+      let foundMarket: MarketType | null = null;
+      if (searchRes.status === 'fulfilled') {
+        const exact = searchRes.value.results.find((r) => r.code === code);
+        if (exact?.name) {
+          foundName = exact.name;
+          foundMarket = exact.marketType;
+        }
+      }
+      if (foundName) setFundName(foundName);
+      if (foundMarket) {
+        setMarketType(foundMarket);
+        setIsPending(MARKET_META[foundMarket].confirmLagDays > 0);
+      }
+      if (navRes.status === 'fulfilled' && navRes.value.unitNav > 0) {
+        setNav(navRes.value.unitNav.toFixed(4));
+      }
+      if (foundName) {
+        setBuyLookupMsg({ ok: true, text: `已识别：${foundName}` });
+      } else if (navRes.status === 'fulfilled') {
+        setBuyLookupMsg({ ok: true, text: `已同步净值 ${navRes.value.unitNav.toFixed(4)}` });
+      } else {
+        setBuyLookupMsg({ ok: false, text: `未查到 ${code}，可手动填写名称` });
+      }
+    } catch (err) {
+      setBuyLookupMsg({ ok: false, text: err instanceof Error ? err.message : '查询失败' });
+    } finally {
+      setBuyLookupLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!open || mode !== 'buy') return;
+    const code = fundCode.trim();
+    if (!/^\d{6}$/.test(code) || code === lastBuyCodeRef.current) return;
+    const t = window.setTimeout(() => {
+      void lookupBuyFundByCode(code);
+    }, 400);
+    return () => window.clearTimeout(t);
+  }, [open, mode, fundCode, lookupBuyFundByCode]);
+
   React.useEffect(() => {
     if (!open) return;
     setMode(initialMode);
+    setBuyLookupMsg(null);
+    lastBuyCodeRef.current = defaultFundCode || '';
     setDate(formatDateISO(new Date()));
     setSearch('');
     setAccountId(
@@ -426,6 +490,52 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Editable 6-digit fund code + auto lookup + editable fund name */}
+          <div className="space-y-2">
+            <div className="grid grid-cols-[1fr_auto] gap-2 items-center">
+              <label className="rounded-[16px] bg-[#F4F4F2] px-3 py-1.5 block">
+                <span className="text-[9.5px] text-[#8A8A86] block">基金代码（6位自动识名）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={fundCode}
+                  onChange={(e) => setFundCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="如 017641"
+                  className="w-full bg-transparent text-xs font-bold text-[#111111] tabular focus:outline-none"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={buyLookupLoading}
+                onClick={() => void lookupBuyFundByCode(fundCode)}
+                className="h-[46px] px-3 rounded-[16px] bg-[#111111] text-[#C7E96E] text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                {buyLookupLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                查名称
+              </button>
+            </div>
+            <label className="rounded-[16px] bg-[#F4F4F2] px-3 py-1.5 block">
+              <span className="text-[9.5px] text-[#8A8A86] block">基金名称（可手动修改）</span>
+              <input
+                type="text"
+                value={fundName}
+                onChange={(e) => setFundName(e.target.value)}
+                placeholder="输入或自动识别官方名称"
+                className="w-full bg-transparent text-xs font-bold text-[#111111] focus:outline-none"
+              />
+            </label>
+            {buyLookupMsg && (
+              <div
+                className={`rounded-[12px] px-3 py-1 text-[10px] font-semibold ${
+                  buyLookupMsg.ok ? 'bg-[#EAF6C9] text-[#1D3B0A]' : 'bg-[#FCE8E8] text-[#9E2A2B]'
+                }`}
+              >
+                {buyLookupMsg.text}
+              </div>
+            )}
           </div>
 
           {/* Account & MarketType pills */}

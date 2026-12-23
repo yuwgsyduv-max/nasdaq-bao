@@ -211,6 +211,8 @@ export interface AppSettings {
   colorScheme: ColorScheme;
   hideAmount: boolean;
   valuationMode?: 'official' | 'estimate';
+  defaultAccountId?: string;
+  lastBackupAt?: string;
   ocrApiEndpoint?: string;
   ocrProvider?: 'openai' | 'gemini';
   ocrApiBaseUrl?: string;
