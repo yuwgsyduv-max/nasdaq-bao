@@ -185,7 +185,69 @@ export function addTradingDays(dateStr: string, lagDays: number): string {
  * Get expected confirmation date based on marketType rules (A-share/Gold/Bond = T, QDII/HK = T+1).
  */
 export function getExpectedConfirmDate(tradeDate: string, marketType: MarketType): string {
-  return addTradingDays(tradeDate, MARKET_META[marketType].confirmLagDays);
+  return addTradingDays(tradeDate, MARKET_META[marketType]?.confirmLagDays ?? 0);
+}
+
+/**
+ * Compute target NAV date & expected confirmation date using 15:00 cutoff rule:
+ * - Before 15:00 on a trading day (Mon-Fri): trade base = today
+ * - At/after 15:00 or weekend: trade base = next trading day
+ * - A-share / Gold / Bond: targetNavDate = tradeBase, expectedConfirmDate = T+1 trading day
+ * - QDII / HK: targetNavDate = tradeBase, expectedConfirmDate = T+2 trading days
+ */
+export function computeOrderSchedule(
+  orderDateTime: string | Date,
+  marketType: MarketType
+): { tradeDate: string; targetNavDate: string; expectedConfirmDate: string; afterCutoff: boolean } {
+  let dt: Date;
+  if (orderDateTime instanceof Date) {
+    dt = new Date(orderDateTime.getTime());
+  } else {
+    const parsed = new Date(orderDateTime.replace(' ', 'T'));
+    dt = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  }
+
+  const minutes = dt.getHours() * 60 + dt.getMinutes();
+  const isWeekend = dt.getDay() === 0 || dt.getDay() === 6;
+  const afterCutoff = minutes >= 15 * 60;
+  const rawDateStr = formatDateISO(dt);
+
+  const tradeBase =
+    isWeekend || afterCutoff ? addTradingDays(rawDateStr, 1) : addTradingDays(rawDateStr, 0);
+  const confirmLag = marketType === 'qdii_us' || marketType === 'qdii_global' || marketType === 'hk' ? 2 : 1;
+
+  return {
+    tradeDate: tradeBase,
+    targetNavDate: tradeBase,
+    expectedConfirmDate: addTradingDays(tradeBase, confirmLag),
+    afterCutoff: isWeekend || afterCutoff,
+  };
+}
+
+/**
+ * Return false for special overseas funds without a matching real-time index quote
+ * (e.g. 日经225, 纳指科技, 标普等权重) so we never force-estimate with NDX100/SPX.
+ */
+export function hasRealTimeEstimateBenchmark(holding: {
+  fundName?: string;
+  marketType: MarketType;
+}): boolean {
+  if (holding.marketType === 'qdii_global') return false;
+  const n = (holding.fundName || '').toLowerCase();
+  if (/日经|225|日本|印度|越南|德国|法国|欧洲|全球|亚太|东南亚|巴西|纳指科技|纳斯达克科技|等权重|市值加权/.test(n)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Default equity position ratio for intraday index estimation:
+ * - ETF feeder (联接): 0.94
+ * - Ordinary index fund: 0.90
+ */
+export function getDefaultPositionRatio(fundName: string, marketType: MarketType): number {
+  if (marketType === 'bond' || marketType === 'gold') return 1.0;
+  return /联接/.test(fundName || '') ? 0.94 : 0.90;
 }
 
 /**

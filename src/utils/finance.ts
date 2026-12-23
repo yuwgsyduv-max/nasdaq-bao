@@ -9,48 +9,54 @@ import type {
   PortfolioSummary,
   Transaction,
 } from '../types';
-import { MARKET_META, MARKET_ORDER } from './marketRules';
+import {
+  getDefaultPositionRatio,
+  hasRealTimeEstimateBenchmark,
+  MARKET_META,
+  MARKET_ORDER,
+} from './marketRules';
 
 /**
- * Compute QDII estimated daily change percentage from Nasdaq-100 and USD/CNH moves.
- * Formula: estimatedChangePct = (1 + ndxChangePct) * (1 + usdCnhChangePct) - 1
- * Optionally scaled by a fund's trackingBeta (default 1.0).
+ * Compute QDII estimated daily change percentage from index move, position ratio, and USD/CNH move.
+ * Formula: estPct = (1 + indexPct * positionRatio) * (1 + usdCnhPct) - 1
  */
 export function calculateQdiiEstimatedChange(
-  ndxChangePct: number,
+  indexChangePct: number,
   usdCnhChangePct: number,
-  trackingBeta = 1
+  positionRatio = 1
 ): number {
-  if (!Number.isFinite(ndxChangePct) || !Number.isFinite(usdCnhChangePct)) {
+  if (!Number.isFinite(indexChangePct) || !Number.isFinite(usdCnhChangePct)) {
     return 0;
   }
-  const beta = Number.isFinite(trackingBeta) && trackingBeta > 0 ? trackingBeta : 1;
-  const raw = (1 + ndxChangePct) * (1 + usdCnhChangePct) - 1;
-  return raw * beta;
+  const ratio = Number.isFinite(positionRatio) && positionRatio > 0 ? positionRatio : 1;
+  return (1 + indexChangePct * ratio) * (1 + usdCnhChangePct) - 1;
 }
 
 /**
- * Compute confirmed buy shares & fee from gross investment amount.
+ * Standard China public-fund OUTER FEE formula (外扣法), keeping high floating-point precision internally:
+ * - netAmount = buyAmount / (1 + feeRate)
+ * - fee = buyAmount - netAmount
+ * - confirmedShares = netAmount / confirmNav
+ * (UI formats only for display; never round intermediate values with .toFixed(2)!)
  */
 export function calculateBuyOrder(amount: number, confirmNav: number, feeRate: number) {
   const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
   const safeNav = confirmNav > 0 && Number.isFinite(confirmNav) ? confirmNav : 0;
   const safeFeeRate = Math.min(0.1, Math.max(0, Number.isFinite(feeRate) ? feeRate : 0));
 
-  const fee = safeAmount * safeFeeRate;
-  const netAmount = Math.max(0, safeAmount - fee);
+  const netAmount = safeAmount / (1 + safeFeeRate);
+  const fee = safeAmount - netAmount;
   const confirmedShares = safeNav > 0 ? netAmount / safeNav : 0;
 
   return {
-    fee: roundTo(fee, 2),
-    netAmount: roundTo(netAmount, 2),
-    confirmedShares: roundTo(confirmedShares, 4),
+    fee,
+    netAmount,
+    confirmedShares,
   };
 }
 
 /**
- * Apply weighted-average cost reduction for a sell transaction.
- * Returns updated costBasis, avgCost, shares, and realized profit.
+ * Apply weighted-average cost reduction for a sell transaction (high precision internally).
  */
 export function calculateSellOrder(
   currentShares: number,
@@ -73,19 +79,19 @@ export function calculateSellOrder(
   const realizedProfit = netProceeds - reducedCost;
 
   const remainingShares = Math.max(0, safeCurrentShares - safeSellShares);
-  const remainingCostBasis = remainingShares > 1e-6 ? Math.max(0, currentCostBasis - reducedCost) : 0;
-  const newAvgCost = remainingShares > 1e-6 ? remainingCostBasis / remainingShares : 0;
+  const remainingCostBasis = remainingShares > 1e-8 ? Math.max(0, currentCostBasis - reducedCost) : 0;
+  const newAvgCost = remainingShares > 1e-8 ? remainingCostBasis / remainingShares : 0;
 
   return {
-    sellShares: roundTo(safeSellShares, 4),
-    fee: roundTo(fee, 2),
-    grossProceeds: roundTo(grossProceeds, 2),
-    netProceeds: roundTo(netProceeds, 2),
-    reducedCost: roundTo(reducedCost, 2),
-    realizedProfit: roundTo(realizedProfit, 2),
-    remainingShares: roundTo(remainingShares, 4),
-    remainingCostBasis: roundTo(remainingCostBasis, 2),
-    newAvgCost: roundTo(newAvgCost, 4),
+    sellShares: safeSellShares,
+    fee,
+    grossProceeds,
+    netProceeds,
+    reducedCost,
+    realizedProfit,
+    remainingShares,
+    remainingCostBasis,
+    newAvgCost,
   };
 }
 
@@ -103,30 +109,53 @@ export function daysBetween(fromDateStr: string | null, toDate: Date = new Date(
 }
 
 /**
- * Resolve the intraday estimated change % for ANY fund based on its marketType and benchmark index.
- * - qdii_us: (1 + benchmark) * (1 + usdCnh) - 1, scaled by beta
- * - hk: (1 + benchmark) * (1 + usdCnh * 0.45) - 1, scaled by beta
- * - a_share / gold / bond: benchmark * beta
+ * Resolve the intraday estimated change % for a fund with strict precision rules:
+ * 1. Special funds without a matching real-time index (日经225 / 纳指科技 / 标普等权重) -> 0%
+ * 2. Strict trade-date check: if indexQuote.quoteDate <= holding.navDate -> 0% (no double counting!)
+ * 3. US QDII RMB: (1 + indexPct * positionRatio) * (1 + usdcnhPct) - 1
+ *    (default positionRatio: 0.94 ETF feeder, 0.90 ordinary index)
  */
 export function calculateHoldingEstimatedChange(
-  holding: Pick<Holding, 'marketType' | 'benchmarkId' | 'trackingBeta'>,
+  holding: Pick<Holding, 'fundName' | 'marketType' | 'benchmarkId' | 'trackingBeta' | 'navDate' | 'positionRatio'>,
   market: MarketSnapshot
 ): number {
+  if (!hasRealTimeEstimateBenchmark(holding)) {
+    return 0;
+  }
+
   const meta = MARKET_META[holding.marketType] || MARKET_META.a_share;
   const benchId = holding.benchmarkId || meta.defaultBenchmarkId;
   const indexQuote = market.indices?.find((i) => i.id === benchId);
-  const beta = Number.isFinite(holding.trackingBeta) && holding.trackingBeta > 0 ? holding.trackingBeta : 1;
+
+  if (!indexQuote || indexQuote.source === 'unavailable' || indexQuote.price <= 0) {
+    return 0;
+  }
+
+  // Strict trade-date guard: NEVER double-count a trading day whose official DWJZ is already published!
+  if (holding.navDate && indexQuote.quoteDate && indexQuote.quoteDate <= holding.navDate) {
+    return 0;
+  }
+
+  const positionRatio =
+    typeof holding.positionRatio === 'number' && Number.isFinite(holding.positionRatio) && holding.positionRatio > 0
+      ? holding.positionRatio
+      : getDefaultPositionRatio(holding.fundName, holding.marketType);
+
+  const fxQuote = market.indices?.find((i) => i.id === 'usdcnh');
+  const usdCnhPct =
+    fxQuote && fxQuote.source !== 'unavailable' && fxQuote.price > 0
+      ? fxQuote.changePct
+      : Number.isFinite(market.usdCnhChangePct)
+        ? market.usdCnhChangePct
+        : 0;
 
   if (holding.marketType === 'qdii_us') {
-    const base = indexQuote ? indexQuote.changePct : market.ndxChangePct;
-    return calculateQdiiEstimatedChange(base, market.usdCnhChangePct, beta);
+    return calculateQdiiEstimatedChange(indexQuote.changePct, usdCnhPct, positionRatio);
   }
   if (holding.marketType === 'hk') {
-    const base = indexQuote ? indexQuote.changePct : 0;
-    return calculateQdiiEstimatedChange(base, market.usdCnhChangePct * 0.45, beta);
+    return calculateQdiiEstimatedChange(indexQuote.changePct, usdCnhPct * 0.45, positionRatio);
   }
-  const base = indexQuote ? indexQuote.changePct : 0;
-  return base * beta;
+  return indexQuote.changePct * positionRatio;
 }
 
 /**
@@ -142,7 +171,7 @@ export function computeHoldingMetrics(
 ): HoldingMetrics {
   const safeShares = Math.max(0, Number.isFinite(holding.shares) ? holding.shares : 0);
   const safeCost = Math.max(0, Number.isFinite(holding.costBasis) ? holding.costBasis : 0);
-  const yesterdayNav = holding.yesterdayNav > 0 ? holding.yesterdayNav : holding.latestNav || 1;
+  const yesterdayNav = holding.yesterdayNav > 0 ? holding.yesterdayNav : holding.latestNav || 0;
   const latestNav = holding.latestNav > 0 ? holding.latestNav : yesterdayNav;
 
   const yesterdayMarketValue = safeShares * yesterdayNav;

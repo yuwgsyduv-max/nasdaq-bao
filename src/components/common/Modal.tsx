@@ -4,8 +4,10 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { SPRING_TACTILE } from './TactileUI';
 
-// Global reference counter so nested/re-rendering modals NEVER lock body overflow permanently
+// Global reference counter & LIFO marker stack so nested/switching modals NEVER lock body scroll
+// or kill a newly opened sibling modal with a stale `history.back()` popstate event.
 let openDrawerCount = 0;
+const modalMarkerStack: string[] = [];
 
 function lockBodyScroll() {
   openDrawerCount += 1;
@@ -34,6 +36,7 @@ interface DrawerProps {
   children: React.ReactNode;
   footer?: React.ReactNode;
   fullHeight?: boolean;
+  zIndex?: number;
 }
 
 export const BottomDrawer: React.FC<DrawerProps> = ({
@@ -44,6 +47,7 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
   children,
   footer,
   fullHeight = false,
+  zIndex = 60,
 }) => {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -52,8 +56,9 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
     if (!open) return;
     lockBodyScroll();
 
-    // Support Android hardware/gesture Back button closing the active drawer first (runs ONCE per open)
     const marker = `__drawer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    modalMarkerStack.push(marker);
+    const mountedAt = Date.now();
     let closedByPop = false;
     try {
       window.history.pushState({ modalMarker: marker }, '');
@@ -62,11 +67,16 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
     }
 
     const onPopState = () => {
+      // Ignore stale popstate events emitted by a sibling drawer closing during the same tick
+      if (Date.now() - mountedAt < 120) return;
+      if (modalMarkerStack[modalMarkerStack.length - 1] !== marker) return;
       closedByPop = true;
       onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key === 'Escape' && modalMarkerStack[modalMarkerStack.length - 1] === marker) {
+        onCloseRef.current();
+      }
     };
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKey);
@@ -74,7 +84,13 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
       unlockBodyScroll();
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKey);
-      if (!closedByPop && window.history.state?.modalMarker === marker) {
+      const idx = modalMarkerStack.indexOf(marker);
+      if (idx >= 0) modalMarkerStack.splice(idx, 1);
+      if (
+        !closedByPop &&
+        modalMarkerStack.length === 0 &&
+        window.history.state?.modalMarker === marker
+      ) {
         try {
           window.history.back();
         } catch {
@@ -92,7 +108,8 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-[60] flex items-end justify-center pointer-events-none"
+          className="fixed inset-0 flex items-end justify-center pointer-events-none"
+          style={{ zIndex }}
           role="dialog"
           aria-modal="true"
           data-no-swipe="true"
@@ -113,9 +130,10 @@ export const BottomDrawer: React.FC<DrawerProps> = ({
             animate={{ y: 0 }}
             exit={{ y: '100%', transitionEnd: { display: 'none', pointerEvents: 'none' } }}
             transition={SPRING_TACTILE}
-            className={`relative z-[61] w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] pointer-events-auto ${
+            className={`relative w-full max-w-[420px] bg-[#FFFFFF] rounded-t-[28px] flex flex-col overflow-hidden shadow-[0_-14px_44px_rgba(0,0,0,0.16)] pointer-events-auto ${
               fullHeight ? 'max-h-[90vh]' : 'max-h-[85vh]'
             }`}
+            style={{ zIndex: zIndex + 1 }}
             onClick={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
             onTouchEnd={(e) => e.stopPropagation()}

@@ -18,7 +18,11 @@ import {
   getTrendBadgeStyle,
   getTrendStyle,
 } from '../../utils/format';
-import { formatShortNavDate, MARKET_META } from '../../utils/marketRules';
+import {
+  formatShortNavDate,
+  hasRealTimeEstimateBenchmark,
+  MARKET_META,
+} from '../../utils/marketRules';
 import { SPRING_TACTILE } from '../common/TactileUI';
 import { FundDetailDrawer } from './FundDetailDrawer';
 import { MarketCalibrateModal } from '../market/MarketCalibrateModal';
@@ -105,6 +109,29 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
     () => accountHoldings.length > 0 && accountHoldings.every((h) => h.navSource === 'lsjz'),
     [accountHoldings]
   );
+
+  // Date sync progress across account holdings (e.g. "10/11 已更新至 12-21")
+  const navDateProgress = useMemo(() => {
+    const dated = accountHoldings.filter((h) => /^\d{4}-\d{2}-\d{2}$/.test(h.navDate));
+    if (dated.length === 0) return null;
+    const latest = dated.reduce((max, h) => (h.navDate > max ? h.navDate : max), dated[0].navDate);
+    const countAtLatest = dated.filter((h) => h.navDate === latest).length;
+    const hasMixedDates = countAtLatest < accountHoldings.length;
+    return { latest, countAtLatest, total: accountHoldings.length, hasMixedDates };
+  }, [accountHoldings]);
+
+  const pendingInfoByHolding = useMemo(() => {
+    const map = new Map<string, { amount: number; earliestDate?: string }>();
+    for (const tx of transactions) {
+      if (tx.status !== 'pending' || (tx.type !== 'buy' && tx.type !== 'dca')) continue;
+      const prev = map.get(tx.holdingId) || { amount: 0, earliestDate: undefined };
+      const cand = tx.expectedConfirmDate || tx.confirmDate;
+      const earliest =
+        cand && (!prev.earliestDate || cand < prev.earliestDate) ? cand : prev.earliestDate;
+      map.set(tx.holdingId, { amount: prev.amount + Math.max(0, tx.amount), earliestDate: earliest });
+    }
+    return map;
+  }, [transactions]);
 
   const now = new Date();
   const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日`;
@@ -307,8 +334,20 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
               )}
             </div>
             {summary.pendingAmount > 0 && (
-              <div className="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FCE89C]/75 text-[#5C4406] text-[10px] font-semibold tabular">
-                ● 含在途待确认 ¥{formatCurrency(summary.pendingAmount, settings.hideAmount)}
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] tabular">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F4F4F2] text-[#111111] font-semibold">
+                  已确认市值 ¥{formatCurrency(summary.confirmedMarketValue, settings.hideAmount)}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FCE89C]/85 text-[#5C4406] font-bold">
+                  ● 在途待确认 ¥{formatCurrency(summary.pendingAmount, settings.hideAmount)}
+                </span>
+              </div>
+            )}
+            {navDateProgress && navDateProgress.hasMixedDates && (
+              <div className="mt-1.5 text-[10px] text-[#8A8A86] tabular">
+                净值进度：{navDateProgress.countAtLatest}/{navDateProgress.total} 已更新至{' '}
+                <strong className="text-[#111111]">{formatShortNavDate(navDateProgress.latest)}</strong>
+                （A股与QDII存在T/T+1时差）
               </div>
             )}
           </div>
@@ -506,9 +545,15 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                           {meta.confirmLagDays === 0 ? 'T日' : 'T+1'} · {formatShortNavDate(holding.navDate)}
                         </span>
                         {valuationMode === 'estimate' ? (
-                          <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
-                            {isManualCalibrated ? '手校估' : '估算'}
-                          </span>
+                          hasRealTimeEstimateBenchmark(holding) ? (
+                            <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
+                              {isManualCalibrated ? '手校估' : '估算'}
+                            </span>
+                          ) : (
+                            <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#ECECE9] text-[#555550] font-semibold">
+                              暂按官方DWJZ
+                            </span>
+                          )
                         ) : (
                           holding.navSource === 'lsjz' && (
                             <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-bold">
@@ -521,11 +566,16 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                             净值失败
                           </span>
                         )}
-                        {metrics.pendingAmount > 0 && (
-                          <span className="text-[9.5px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold">
-                            在途
-                          </span>
-                        )}
+                        {(() => {
+                          const pInfo = pendingInfoByHolding.get(holding.id);
+                          if (!pInfo || pInfo.amount <= 0) return null;
+                          return (
+                            <span className="text-[9px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold tabular">
+                              在途待确认 ¥{settings.hideAmount ? '**' : pInfo.amount.toFixed(0)}
+                              {pInfo.earliestDate ? `（预计${formatShortNavDate(pInfo.earliestDate)}确认）` : ''}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>

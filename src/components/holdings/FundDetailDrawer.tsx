@@ -283,8 +283,9 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => {
+                const target = holding;
                 onClose();
-                onQuickBuy(holding);
+                window.setTimeout(() => onQuickBuy(target), 0);
               }}
               className="col-span-2 py-3 rounded-full bg-[#111111] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
             >
@@ -294,8 +295,9 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => {
+                const target = holding;
                 onClose();
-                onQuickSell(holding);
+                window.setTimeout(() => onQuickSell(target), 0);
               }}
               className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition"
             >
@@ -733,11 +735,26 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                   {tx.status === 'pending' ? (
                     <button
                       type="button"
-                      onClick={() => confirmPendingTransaction(tx.id, holding.latestNav)}
-                      className="w-7 h-7 rounded-full bg-[#C7E96E] text-[#1D3B0A] flex items-center justify-center"
-                      title="确认份额"
+                      onClick={() => {
+                        const navBase = holding.latestNav > 0 ? holding.latestNav : tx.nav;
+                        const estShares = navBase > 0 ? (tx.amount / (1 + tx.feeRate)) / navBase : 0;
+                        const input = window.prompt(
+                          `核对确认「${tx.fundName}」\n买入 ¥${tx.amount.toFixed(2)}，留空按官方净值 ${navBase.toFixed(4)} 外扣法自动算份额；或直接输入支付宝实得份额：`,
+                          estShares > 0 ? estShares.toFixed(4) : ''
+                        );
+                        if (input === null) return;
+                        const parsedShares = parseFloat(input.trim());
+                        confirmPendingTransaction(
+                          tx.id,
+                          navBase,
+                          Number.isFinite(parsedShares) && parsedShares > 0 ? parsedShares : undefined
+                        );
+                      }}
+                      className="px-2.5 h-7 rounded-full bg-[#C7E96E] text-[#1D3B0A] text-[10px] font-bold flex items-center gap-1 shrink-0"
+                      title="核对确认份额"
                     >
-                      <CheckCircle2 className="w-4 h-4" />
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      确认
                     </button>
                   ) : (
                     <button

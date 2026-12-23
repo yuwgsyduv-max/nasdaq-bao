@@ -124,6 +124,7 @@ export interface Holding {
   navDate: string; // official FSRQ
   navStatus: NavStatus;
   trackingBeta: number;
+  positionRatio?: number;
   defaultFeeRate: number;
   purchaseLimitText: string;
   lastDcaDate: string | null;
@@ -142,6 +143,9 @@ export interface Transaction {
   type: TxType;
   status: TxStatus;
   date: string;
+  orderTime?: string;
+  targetNavDate?: string;
+  expectedConfirmDate?: string;
   confirmDate?: string;
   amount: number;
   fee: number;

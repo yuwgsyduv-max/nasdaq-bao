@@ -109,9 +109,13 @@ interface FundStoreState {
     navDate?: string;
     feeRate: number;
     date: string;
+    orderTime?: string;
+    targetNavDate?: string;
+    expectedConfirmDate?: string;
     type: TxType;
     status: TxStatus;
     trackingBeta?: number;
+    positionRatio?: number;
     purchaseLimitText?: string;
     note?: string;
   }) => string;
@@ -133,12 +137,13 @@ interface FundStoreState {
     yesterdayNav?: number;
     marketType?: MarketType;
     navDate?: string;
+    positionRatio?: number;
     purchaseLimitText?: string;
     defaultFeeRate?: number;
   }) => void;
   calibrateAllHoldingsNamesAndNavs: () => Promise<{ updatedCount: number; failedCount: number }>;
   deleteHolding: (holdingId: string) => void;
-  confirmPendingTransaction: (txId: string, confirmNav: number) => void;
+  confirmPendingTransaction: (txId: string, confirmNav: number, overrideShares?: number) => void;
   deleteTransaction: (txId: string) => void;
 
   // OCR Batch Import (fetches real official DWJZ before converting amount -> shares)
@@ -400,47 +405,92 @@ export const useFundStore = create<FundStoreState>()(
           }
         });
 
-        set((s) => ({
-          isNavRefreshing: false,
-          holdings: s.holdings.map((h) => {
-            const ok = successMap.get(h.fundCode);
-            if (ok) {
-              return {
-                ...h,
-                latestNav: ok.unitNav,
-                yesterdayNav: ok.prevUnitNav,
-                navDate: ok.navDate,
-                navStatus: 'updated',
-                navSource: 'lsjz',
-                navError: undefined,
-                navUpdatedAt: `${ok.navDate} 官方DWJZ`,
+        let autoConfirmedCount = 0;
+
+        set((s) => {
+          const nextTransactions = s.transactions.map((t) => ({ ...t }));
+          const pendingAddsByHolding = new Map<string, { addedShares: number; addedCost: number }>();
+
+          for (let i = 0; i < nextTransactions.length; i++) {
+            const tx = nextTransactions[i];
+            if (tx.status !== 'pending' || (tx.type !== 'buy' && tx.type !== 'dca')) continue;
+            const ok = successMap.get(tx.fundCode);
+            if (!ok || !(ok.unitNav > 0)) continue;
+            const targetDate = tx.targetNavDate || tx.date;
+            if (targetDate && ok.navDate >= targetDate) {
+              const { fee, confirmedShares } = calculateBuyOrder(tx.amount, ok.unitNav, tx.feeRate);
+              nextTransactions[i] = {
+                ...tx,
+                status: 'confirmed',
+                confirmDate: ok.navDate,
+                nav: ok.unitNav,
+                fee,
+                shares: confirmedShares,
+                note: `${tx.note ? tx.note + ' · ' : ''}官方${ok.navDate}自动转正`,
               };
+              const prev = pendingAddsByHolding.get(tx.holdingId) || { addedShares: 0, addedCost: 0 };
+              pendingAddsByHolding.set(tx.holdingId, {
+                addedShares: prev.addedShares + confirmedShares,
+                addedCost: prev.addedCost + tx.amount,
+              });
+              autoConfirmedCount += 1;
             }
-            const failMsg = failMap.get(h.fundCode);
-            return failMsg ? { ...h, navError: failMsg } : h;
-          }),
-          watchlist: s.watchlist.map((w) => {
-            const ok = successMap.get(w.code);
-            if (ok) {
-              return {
-                ...w,
-                unitNav: ok.unitNav,
-                prevNav: ok.prevUnitNav,
-                navDate: ok.navDate,
-                dailyChangePct: ok.dailyChangePct,
-                source: 'lsjz',
-                navError: undefined,
-              };
-            }
-            const failMsg = failMap.get(w.code);
-            return failMsg ? { ...w, navError: failMsg } : w;
-          }),
-          navError:
-            failMap.size > 0
-              ? `有 ${failMap.size}/${codes.length} 只基金官方净值(lsjz)拉取失败，请重试`
-              : null,
-          debugLogs: [...newLogs, ...s.debugLogs].slice(0, 40),
-        }));
+          }
+
+          return {
+            isNavRefreshing: false,
+            transactions: nextTransactions,
+            holdings: s.holdings.map((h) => {
+              const ok = successMap.get(h.fundCode);
+              const pendingAdd = pendingAddsByHolding.get(h.id);
+              const nextShares = pendingAdd ? h.shares + pendingAdd.addedShares : h.shares;
+              const nextCostBasis = pendingAdd ? h.costBasis + pendingAdd.addedCost : h.costBasis;
+              const nextAvgCost = pendingAdd && nextShares > 0 ? nextCostBasis / nextShares : h.avgCost;
+              if (ok) {
+                return {
+                  ...h,
+                  shares: nextShares,
+                  costBasis: nextCostBasis,
+                  avgCost: nextAvgCost,
+                  latestNav: ok.unitNav,
+                  yesterdayNav: ok.prevUnitNav,
+                  navDate: ok.navDate,
+                  navStatus: 'updated',
+                  navSource: 'lsjz',
+                  navError: undefined,
+                  navUpdatedAt: `${ok.navDate} 官方DWJZ`,
+                };
+              }
+              const failMsg = failMap.get(h.fundCode);
+              return failMsg ? { ...h, navError: failMsg } : h;
+            }),
+            watchlist: s.watchlist.map((w) => {
+              const ok = successMap.get(w.code);
+              if (ok) {
+                return {
+                  ...w,
+                  unitNav: ok.unitNav,
+                  prevNav: ok.prevUnitNav,
+                  navDate: ok.navDate,
+                  dailyChangePct: ok.dailyChangePct,
+                  source: 'lsjz',
+                  navError: undefined,
+                };
+              }
+              const failMsg = failMap.get(w.code);
+              return failMsg ? { ...w, navError: failMsg } : w;
+            }),
+            navError:
+              failMap.size > 0
+                ? `有 ${failMap.size}/${codes.length} 只基金官方净值(lsjz)拉取失败，请重试`
+                : null,
+            debugLogs: [...newLogs, ...s.debugLogs].slice(0, 40),
+          };
+        });
+
+        if (autoConfirmedCount > 0) {
+          get().showToast(`有 ${autoConfirmedCount} 笔在途定投已按官方 DWJZ 自动确认转正`);
+        }
       },
 
       refreshValuation: async (options) => {
@@ -718,9 +768,10 @@ export const useFundStore = create<FundStoreState>()(
           params.benchmarkId || existing?.benchmarkId || preset?.benchmarkId || inferBenchmarkId(params.fundName, marketType);
 
         const holdingId = existing ? existing.id : `h-${params.fundCode}-${params.accountId}-${Date.now()}`;
-        const safeNav = params.nav > 0 ? params.nav : preset?.referenceNav ?? 1;
-        const { fee, confirmedShares } = calculateBuyOrder(params.amount, safeNav, params.feeRate);
-        const expectedConfirmDate = getExpectedConfirmDate(params.date, marketType);
+        const safeNav = params.nav > 0 ? params.nav : preset?.referenceNav ?? 0;
+        const { fee, confirmedShares } = calculateBuyOrder(params.amount, safeNav > 0 ? safeNav : 1, params.feeRate);
+        const expectedConfirmDate = params.expectedConfirmDate || getExpectedConfirmDate(params.date, marketType);
+        const targetNavDate = params.targetNavDate || params.date;
         const navDate = params.navDate || preset?.navDate || params.date;
 
         const newTx: Transaction = {
@@ -733,16 +784,19 @@ export const useFundStore = create<FundStoreState>()(
           type: params.type,
           status: params.status,
           date: params.date,
+          orderTime: params.orderTime,
+          targetNavDate,
+          expectedConfirmDate,
           confirmDate: expectedConfirmDate,
-          amount: roundTo(params.amount, 2),
+          amount: params.amount,
           fee,
           feeRate: params.feeRate,
-          nav: roundTo(safeNav, 4),
-          shares: params.status === 'confirmed' ? confirmedShares : 0,
+          nav: safeNav,
+          shares: params.status === 'confirmed' && safeNav > 0 ? confirmedShares : 0,
           note:
             params.note ||
             (params.status === 'pending'
-              ? `在途（预计 ${expectedConfirmDate} 确认）`
+              ? `在途待确认（预计 ${expectedConfirmDate.slice(5)} 确认）`
               : params.type === 'dca'
                 ? '定投打卡'
                 : '手动加仓'),
@@ -756,19 +810,19 @@ export const useFundStore = create<FundStoreState>()(
               if (params.status === 'pending') {
                 return { ...h, lastDcaDate: params.type === 'dca' ? params.date : h.lastDcaDate };
               }
-              const nextShares = roundTo(h.shares + confirmedShares, 4);
-              const nextCostBasis = roundTo(h.costBasis + params.amount, 2);
+              const nextShares = h.shares + confirmedShares;
+              const nextCostBasis = h.costBasis + params.amount;
               return {
                 ...h,
                 shares: nextShares,
                 costBasis: nextCostBasis,
-                avgCost: nextShares > 0 ? roundTo(nextCostBasis / nextShares, 4) : 0,
+                avgCost: nextShares > 0 ? nextCostBasis / nextShares : 0,
                 lastDcaDate: params.type === 'dca' ? params.date : h.lastDcaDate,
               };
             });
           } else {
-            const initShares = params.status === 'confirmed' ? confirmedShares : 0;
-            const initCost = params.status === 'confirmed' ? roundTo(params.amount, 2) : 0;
+            const initShares = params.status === 'confirmed' && safeNav > 0 ? confirmedShares : 0;
+            const initCost = params.status === 'confirmed' ? params.amount : 0;
             nextHoldings.push({
               id: holdingId,
               fundCode: params.fundCode,
@@ -778,18 +832,19 @@ export const useFundStore = create<FundStoreState>()(
               benchmarkId,
               shares: initShares,
               costBasis: initCost,
-              avgCost: initShares > 0 ? roundTo(initCost / initShares, 4) : roundTo(safeNav, 4),
+              avgCost: initShares > 0 ? initCost / initShares : safeNav,
               realizedProfit: 0,
-              yesterdayNav: roundTo(safeNav, 4),
-              latestNav: roundTo(safeNav, 4),
+              yesterdayNav: safeNav,
+              latestNav: safeNav,
               navDate,
-              navStatus: 'updated',
+              navStatus: params.status === 'pending' ? 'estimated' : 'updated',
               navSource: 'init',
               trackingBeta: params.trackingBeta ?? preset?.trackingBeta ?? 0.96,
-              defaultFeeRate: params.feeRate ?? preset?.defaultFeeRate ?? MARKET_META[marketType].defaultFeeRate,
+              positionRatio: params.positionRatio,
+              defaultFeeRate: params.feeRate ?? preset?.defaultFeeRate ?? (MARKET_META[marketType]?.defaultFeeRate ?? 0),
               purchaseLimitText: params.purchaseLimitText ?? preset?.purchaseLimitText ?? '不限购',
               lastDcaDate: params.type === 'dca' ? params.date : null,
-              navUpdatedAt: `${navDate} ${MARKET_META[marketType].confirmRuleText}`,
+              navUpdatedAt: `${navDate} ${(MARKET_META[marketType] || MARKET_META.a_share).confirmRuleText}`,
             });
           }
           return { holdings: nextHoldings, transactions: [newTx, ...s.transactions] };
@@ -801,8 +856,8 @@ export const useFundStore = create<FundStoreState>()(
 
         get().showToast(
           params.status === 'pending'
-            ? `已记在途 ¥${params.amount.toFixed(0)}（${MARKET_META[marketType].confirmRuleText}）`
-            : `已确认 ${confirmedShares.toFixed(2)} 份`
+            ? `已记在途待确认 ¥${params.amount.toFixed(2)}（预计 ${expectedConfirmDate.slice(5)} 确认）`
+            : `已确认 +${confirmedShares.toFixed(2)} 份（外扣法含费）`
         );
         return holdingId;
       },
@@ -853,11 +908,11 @@ export const useFundStore = create<FundStoreState>()(
         get().showToast(`减仓成功，落袋盈亏 ${sellResult.realizedProfit >= 0 ? '+' : ''}${sellResult.realizedProfit.toFixed(2)}`);
       },
 
-      modifyHolding: ({ holdingId, fundCode, fundName, shares, avgCost, latestNav, yesterdayNav, marketType, navDate, purchaseLimitText, defaultFeeRate }) => {
-        const safeShares = Math.max(0, roundTo(shares, 4));
-        const safeAvg = Math.max(0, roundTo(avgCost, 4));
-        const safeNav = Math.max(0.0001, roundTo(latestNav, 4));
-        const safeCostBasis = roundTo(safeShares * safeAvg, 2);
+      modifyHolding: ({ holdingId, fundCode, fundName, shares, avgCost, latestNav, yesterdayNav, marketType, navDate, positionRatio, purchaseLimitText, defaultFeeRate }) => {
+        const safeShares = Math.max(0, Number.isFinite(shares) ? shares : 0);
+        const safeAvg = Math.max(0, Number.isFinite(avgCost) ? avgCost : 0);
+        const safeNav = Math.max(0.0001, Number.isFinite(latestNav) ? latestNav : 0.0001);
+        const safeCostBasis = safeShares * safeAvg;
         const cleanCode = fundCode?.trim();
         const cleanName = fundName?.trim();
 
@@ -872,9 +927,13 @@ export const useFundStore = create<FundStoreState>()(
                   avgCost: safeAvg,
                   costBasis: safeCostBasis,
                   latestNav: safeNav,
-                  yesterdayNav: yesterdayNav && yesterdayNav > 0 ? roundTo(yesterdayNav, 4) : h.yesterdayNav,
+                  yesterdayNav: yesterdayNav && yesterdayNav > 0 ? yesterdayNav : h.yesterdayNav,
                   marketType: marketType ?? h.marketType,
                   navDate: navDate ?? h.navDate,
+                  positionRatio:
+                    typeof positionRatio === 'number' && Number.isFinite(positionRatio) && positionRatio > 0
+                      ? positionRatio
+                      : h.positionRatio,
                   purchaseLimitText: purchaseLimitText ?? h.purchaseLimitText,
                   defaultFeeRate: defaultFeeRate ?? h.defaultFeeRate,
                 }
@@ -962,11 +1021,16 @@ export const useFundStore = create<FundStoreState>()(
         get().showToast('已删除该持仓及关联流水', 'info');
       },
 
-      confirmPendingTransaction: (txId, confirmNav) => {
+      confirmPendingTransaction: (txId, confirmNav, overrideShares) => {
         const tx = get().transactions.find((t) => t.id === txId);
         if (!tx || tx.status !== 'pending') return;
         const safeNav = confirmNav > 0 ? confirmNav : tx.nav;
-        const { fee, confirmedShares } = calculateBuyOrder(tx.amount, safeNav, tx.feeRate);
+        const calc = calculateBuyOrder(tx.amount, safeNav > 0 ? safeNav : 1, tx.feeRate);
+        const confirmedShares =
+          typeof overrideShares === 'number' && Number.isFinite(overrideShares) && overrideShares > 0
+            ? overrideShares
+            : calc.confirmedShares;
+        const fee = calc.fee;
         const today = formatDateISO(new Date());
 
         set((s) => ({
@@ -976,23 +1040,23 @@ export const useFundStore = create<FundStoreState>()(
                   ...t,
                   status: 'confirmed',
                   confirmDate: today,
-                  nav: roundTo(safeNav, 4),
+                  nav: safeNav,
                   fee,
                   shares: confirmedShares,
-                  note: `${t.note ? t.note + ' · ' : ''}已确认`,
+                  note: `${t.note ? t.note + ' · ' : ''}已确认${overrideShares ? '（核对实得份额）' : ''}`,
                 }
               : t
           ),
           holdings: s.holdings.map((h) => {
             if (h.id !== tx.holdingId) return h;
-            const nextShares = roundTo(h.shares + confirmedShares, 4);
-            const nextCostBasis = roundTo(h.costBasis + tx.amount, 2);
+            const nextShares = h.shares + confirmedShares;
+            const nextCostBasis = h.costBasis + tx.amount;
             return {
               ...h,
               shares: nextShares,
               costBasis: nextCostBasis,
-              avgCost: nextShares > 0 ? roundTo(nextCostBasis / nextShares, 4) : 0,
-              latestNav: roundTo(safeNav, 4),
+              avgCost: nextShares > 0 ? nextCostBasis / nextShares : 0,
+              latestNav: safeNav > 0 ? safeNav : h.latestNav,
             };
           }),
         }));

@@ -28,7 +28,11 @@ import {
 } from '../../services/ocrService';
 import { fetchOfficialFundNav, searchFundsEastmoney } from '../../services/marketApi';
 import { cleanAndParseLlmJson } from '../../services/ocrTextLlmService';
-import { getExpectedConfirmDate, inferMarketType, MARKET_META } from '../../utils/marketRules';
+import {
+  computeOrderSchedule,
+  inferMarketType,
+  MARKET_META,
+} from '../../utils/marketRules';
 import type { MarketType, OcrParsedItem } from '../../types';
 
 export type QuickActionMode = 'buy' | 'sell' | 'ocr';
@@ -96,6 +100,11 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   // Buy-mode 6-digit fund code lookup state
   const [buyLookupLoading, setBuyLookupLoading] = useState(false);
   const [buyLookupMsg, setBuyLookupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [orderTime, setOrderTime] = useState(() => {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  });
   const lastBuyCodeRef = useRef('');
 
   const lookupBuyFundByCode = React.useCallback(async (rawCode: string) => {
@@ -124,7 +133,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       if (foundName) setFundName(foundName);
       if (foundMarket) {
         setMarketType(foundMarket);
-        setIsPending(MARKET_META[foundMarket].confirmLagDays > 0);
+        setIsPending((MARKET_META[foundMarket] || MARKET_META.a_share).confirmLagDays > 0);
       }
       if (navRes.status === 'fulfilled' && navRes.value.unitNav > 0) {
         setNav(navRes.value.unitNav.toFixed(4));
@@ -157,8 +166,11 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     if (!open) return;
     setMode(initialMode);
     setBuyLookupMsg(null);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    setOrderTime(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`);
     lastBuyCodeRef.current = defaultFundCode || '';
-    setDate(formatDateISO(new Date()));
+    setDate(formatDateISO(now));
     setSearch('');
     setAccountId(
       defaultAccountId || (activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || 'alipay')
@@ -168,29 +180,47 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       const existing = holdings.find((h) => h.fundCode === defaultFundCode);
       const watch = watchlist.find((w) => w.code === defaultFundCode);
       const preset = FUND_PRESETS.find((f) => f.code === defaultFundCode);
-      const mt = existing?.marketType || watch?.marketType || preset?.marketType || 'a_share';
+      const mt: MarketType = existing?.marketType || watch?.marketType || preset?.marketType || 'a_share';
+      const meta = MARKET_META[mt] || MARKET_META.a_share;
       setFundCode(defaultFundCode);
       setFundName(existing?.fundName || watch?.name || preset?.name || '');
       setMarketType(mt);
-      setNav((existing?.latestNav || watch?.unitNav || preset?.referenceNav || 1).toFixed(4));
-      setFeeRatePct(((existing?.defaultFeeRate ?? preset?.defaultFeeRate ?? MARKET_META[mt].defaultFeeRate) * 100).toFixed(2));
-      setIsPending(MARKET_META[mt].confirmLagDays > 0);
+      const initNav = existing?.latestNav || watch?.unitNav || preset?.referenceNav || 0;
+      setNav(initNav > 0 ? initNav.toFixed(4) : '');
+      setFeeRatePct(((existing?.defaultFeeRate ?? preset?.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setIsPending(true);
       if (existing) {
         setSellHoldingId(existing.id);
-        setSellNav(existing.latestNav.toFixed(4));
+        setSellNav(existing.latestNav > 0 ? existing.latestNav.toFixed(4) : '');
+      }
+      if (initNav <= 0 && /^\d{6}$/.test(defaultFundCode)) {
+        void lookupBuyFundByCode(defaultFundCode);
       }
     } else if (holdings.length > 0) {
       setSellHoldingId(holdings[0].id);
-      setSellNav(holdings[0].latestNav.toFixed(4));
+      setSellNav(holdings[0].latestNav > 0 ? holdings[0].latestNav.toFixed(4) : '');
+      const first = holdings[0];
+      const mt: MarketType = first.marketType || 'a_share';
+      const meta = MARKET_META[mt] || MARKET_META.a_share;
+      setFundCode(first.fundCode);
+      setFundName(first.fundName);
+      setMarketType(mt);
+      setNav(first.latestNav > 0 ? first.latestNav.toFixed(4) : '');
+      setFeeRatePct(((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setIsPending(true);
+      lastBuyCodeRef.current = first.fundCode;
+    } else if (FUND_PRESETS.length > 0) {
       const first = FUND_PRESETS[0];
+      const meta = MARKET_META[first.marketType] || MARKET_META.a_share;
       setFundCode(first.code);
       setFundName(first.name);
       setMarketType(first.marketType);
-      setNav(first.referenceNav.toFixed(4));
-      setFeeRatePct((first.defaultFeeRate * 100).toFixed(2));
-      setIsPending(MARKET_META[first.marketType].confirmLagDays > 0);
+      setNav(first.referenceNav > 0 ? first.referenceNav.toFixed(4) : '');
+      setFeeRatePct(((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setIsPending(true);
+      lastBuyCodeRef.current = '';
     }
-  }, [open, initialMode, defaultFundCode, defaultAccountId, activeAccountId, accounts, holdings, watchlist]);
+  }, [open, initialMode, defaultFundCode, defaultAccountId, activeAccountId, accounts, holdings, watchlist, lookupBuyFundByCode]);
 
   const filteredFunds = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -204,14 +234,16 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     );
   }, [search]);
 
+  const parsedNav = parseFloat(nav) || 0;
   const buyPreview = calculateBuyOrder(
     amount,
-    parseFloat(nav) || 1,
+    parsedNav > 0 ? parsedNav : 1,
     (parseFloat(feeRatePct) || 0) / 100
   );
 
-  const expectedConfirmDate = getExpectedConfirmDate(date, marketType);
-  const marketMeta = MARKET_META[marketType];
+  const marketMeta = MARKET_META[marketType] || MARKET_META.a_share;
+  const schedule = computeOrderSchedule(orderTime || date, marketType);
+  const expectedConfirmDate = schedule.expectedConfirmDate;
 
   const selectedSellHolding = holdings.find((h) => h.id === sellHoldingId) || holdings[0];
   const sellPreview = selectedSellHolding
@@ -232,14 +264,17 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       accountId,
       marketType,
       amount,
-      nav: parseFloat(nav) || 1,
+      nav: parsedNav,
       feeRate: (parseFloat(feeRatePct) || 0) / 100,
-      date,
+      date: schedule.tradeDate,
+      orderTime: orderTime.replace('T', ' '),
+      targetNavDate: schedule.targetNavDate,
+      expectedConfirmDate: schedule.expectedConfirmDate,
       type: 'dca',
       status: isPending ? 'pending' : 'confirmed',
       note: isPending
-        ? `定投打卡（${marketMeta.confirmRuleText}，预计 ${expectedConfirmDate}）`
-        : '定投打卡（已确认份额）',
+        ? `在途待确认（${schedule.afterCutoff ? '15:00后顺延' : '当日15:00前'}，净值日 ${schedule.targetNavDate.slice(5)}，预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`
+        : '定投打卡（已确认持仓·外扣法）',
     });
     onClose();
   };
@@ -347,6 +382,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   return (
     <BottomDrawer
       open={open}
+      zIndex={70}
       onClose={() => {
         handleResetOcr();
         onClose();
@@ -572,58 +608,122 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
             ))}
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          {/* Top Order Status Toggle: 买入待确认（在途） vs 已确认持仓 */}
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#ECECE9]">
+            <button
+              type="button"
+              onClick={() => setIsPending(true)}
+              className={`py-2 rounded-full text-xs font-bold transition-colors ${
+                isPending ? 'bg-[#FCE89C] text-[#5C4406] shadow-sm' : 'text-[#8A8A86]'
+              }`}
+            >
+              ● 买入待确认（在途）
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsPending(false)}
+              className={`py-2 rounded-full text-xs font-bold transition-colors ${
+                !isPending ? 'bg-[#111111] text-[#C7E96E] shadow-sm' : 'text-[#8A8A86]'
+              }`}
+            >
+              ✓ 已确认持仓
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
             <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">
-              <span className="text-[10px] text-[#8A8A86] block">参考净值</span>
+              <span className="text-[10px] text-[#8A8A86] block">
+                {isPending ? '下单时间（15:00截单）' : '确认/交易时间'}
+              </span>
+              <input
+                type="datetime-local"
+                value={orderTime}
+                onChange={(e) => {
+                  setOrderTime(e.target.value);
+                  if (e.target.value) setDate(e.target.value.slice(0, 10));
+                }}
+                className="w-full bg-transparent text-[10.5px] font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+              />
+            </label>
+            <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">
+              <span className="text-[10px] text-[#8A8A86] block">
+                {isPending ? '参考净值（转正用DWJZ）' : '确认净值'}
+              </span>
               <input
                 type="number"
                 step="0.0001"
                 value={nav}
                 onChange={(e) => setNav(e.target.value)}
+                placeholder="自动同步"
                 className="w-full bg-transparent text-xs font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
-              />
-            </label>
-            <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">
-              <span className="text-[10px] text-[#8A8A86] block">费率(%)</span>
-              <input
-                type="number"
-                step="0.01"
-                value={feeRatePct}
-                onChange={(e) => setFeeRatePct(e.target.value)}
-                className="w-full bg-transparent text-xs font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
-              />
-            </label>
-            <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">
-              <span className="text-[10px] text-[#8A8A86] block">交易日期</span>
-              <input
-                type="date"
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="w-full bg-transparent text-[11px] font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
               />
             </label>
           </div>
 
-          {/* Market-specific confirmation rule + pending toggle */}
-          <div className="rounded-[20px] bg-[#F4F4F2] px-3.5 py-2.5 space-y-1.5">
+          {/* Fee rate quick presets + custom */}
+          <div className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setIsPending((v) => !v)}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors ${
-                  isPending ? 'bg-[#FCE89C] text-[#5C4406]' : 'bg-[#EAF6C9] text-[#1D3B0A]'
-                }`}
-              >
-                {isPending ? `● 在途（预计${expectedConfirmDate.slice(5)}确认）` : '✓ 已确认份额'}
-              </button>
-              <div className="text-right text-[11px] text-[#8A8A86] tabular">
-                费 <strong className="text-[#111111]">¥{buyPreview.fee.toFixed(2)}</strong> · 约{' '}
-                <strong className="text-[#111111]">{buyPreview.confirmedShares.toFixed(2)} 份</strong>
+              <span className="text-[10px] text-[#8A8A86]">申购费率（公募外扣法）</span>
+              <div className="inline-flex items-center gap-1">
+                <input
+                  type="number"
+                  step="0.01"
+                  value={feeRatePct}
+                  onChange={(e) => setFeeRatePct(e.target.value)}
+                  className="w-12 rounded-md bg-white px-1.5 py-0.5 text-right text-[11px] font-bold text-[#111111] tabular focus:outline-none"
+                />
+                <span className="text-[10px] text-[#8A8A86]">%</span>
               </div>
             </div>
-            <div className="text-[10px] text-[#8A8A86]">
-              规则：<strong className="text-[#111111]">{marketMeta.label}</strong> 默认按{' '}
-              <strong className="text-[#111111]">{marketMeta.confirmRuleText}</strong>
+            <div className="grid grid-cols-3 gap-1.5">
+              {[
+                { val: '0', label: '0% (C类)' },
+                { val: '0.12', label: '0.12%' },
+                { val: '0.15', label: '0.15% (A类1折)' },
+              ].map((opt) => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  onClick={() => setFeeRatePct(opt.val)}
+                  className={`py-1 rounded-full text-[10px] font-bold transition-colors ${
+                    Number(feeRatePct) === Number(opt.val)
+                      ? 'bg-[#111111] text-[#C7E96E]'
+                      : 'bg-white text-[#555550]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Schedule & outer-fee calculation preview */}
+          <div className="rounded-[20px] bg-[#F4F4F2] px-3.5 py-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] tabular">
+              <span className="text-[#8A8A86]">
+                外扣费 <strong className="text-[#111111]">¥{buyPreview.fee.toFixed(2)}</strong>
+              </span>
+              <span className="text-[#8A8A86]">
+                净额 <strong className="text-[#111111]">¥{buyPreview.netAmount.toFixed(2)}</strong> · 约{' '}
+                <strong className="text-[#111111]">
+                  {parsedNav > 0 ? buyPreview.confirmedShares.toFixed(4) : '--'} 份
+                </strong>
+              </span>
+            </div>
+            <div className="text-[10px] text-[#8A8A86] leading-snug">
+              {isPending ? (
+                <>
+                  规则：<strong className="text-[#111111]">{marketMeta.label}</strong>（
+                  {schedule.afterCutoff ? '15:00后/非交易日顺延' : '15:00前'}）→ 净值归属日{' '}
+                  <strong className="text-[#111111] tabular">{schedule.targetNavDate.slice(5)}</strong>
+                  ，预计 <strong className="text-[#5C4406] tabular">{expectedConfirmDate.slice(5)}</strong>{' '}
+                  确认（同步到 DWJZ 后自动转正）
+                </>
+              ) : (
+                <>
+                  立即按外扣法计入已确认份额，总成本 = 原成本 + ¥{amount.toFixed(2)}（含申购费）
+                </>
+              )}
             </div>
           </div>
         </div>
