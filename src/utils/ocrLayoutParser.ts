@@ -39,10 +39,10 @@ export interface DetectedHeader {
 }
 
 export interface ColumnBuckets {
-  amountMaxX: number; // Bucket 1: [0, amountMaxX)
-  dailyMaxX: number;  // Bucket 2: [amountMaxX, dailyMaxX)
-  holdMaxX: number;   // Bucket 3: [dailyMaxX, holdMaxX)
-  // Bucket 4: [holdMaxX, 1.0]
+  amountMaxX: number; // Bucket 0: [0, amountMaxX)
+  dailyMaxX: number;  // Bucket 1: [amountMaxX, dailyMaxX)
+  holdMaxX: number;   // Bucket 2: [dailyMaxX, holdMaxX)
+  // Bucket 3: [holdMaxX, 1.0]
 }
 
 export const DEFAULT_ALIPAY_BUCKETS: ColumnBuckets = {
@@ -57,10 +57,10 @@ export interface ParsedOcrFundRow {
   share_class: string; // 'A' | 'C' | 'E' | 'H' | 'I' | 'Y' | ''
   asset_type: 'fund' | 'cash';
   hold_amount: number | null;
-  hold_profit: number | null; // STRICTLY null when bucket 3 is empty (never shifted!)
+  hold_profit: number | null; // STRICTLY null when bucket 2 is empty (never shifted!)
   daily_profit: number | null;
-  total_profit: number | null; // Bucket 4 cumulative profit (累计收益)
-  hold_profit_rate: string | null; // e.g. "+0.52%" / "-2.91%"
+  total_profit: number | null; // Bucket 3 cumulative profit (累计收益)
+  hold_profit_rate: string | null; // e.g. "+0.51%" / "-2.91%"
   shares: number | null;
   avg_cost: number | null;
   confidence: number;
@@ -71,6 +71,23 @@ export interface ParsedOcrFundRow {
   rawTexts: string[];
 }
 
+export interface SliceDebugEntry {
+  index: number;
+  topY: number;
+  bottomY: number;
+  anchorText: string;
+  status: 'fund' | 'cash_skipped' | 'empty_skipped';
+  fundName?: string;
+  numbers?: {
+    amount: number | null;
+    daily: number | null;
+    hold: number | null;
+    total: number | null;
+    rate: string | null;
+  };
+  reason?: string;
+}
+
 export interface LayoutParseResult {
   header: DetectedHeader | null;
   buckets: ColumnBuckets;
@@ -78,6 +95,11 @@ export interface LayoutParseResult {
   normalizedBoxes: NormalizedOcrBox[];
   rows: ParsedOcrFundRow[];
   filteredNoiseCount: number;
+  sliceCount: number;
+  skippedCashCount: number;
+  discardedTailBoxCount: number;
+  sliceLogs: SliceDebugEntry[];
+  sliceDebugText: string;
 }
 
 // Single UI button / chrome words (do NOT include header keywords like 累计收益 / 日收益 / 持有收益!)
@@ -89,12 +111,18 @@ const TAG_LINE_STRIP_RE =
   /(金选指数基金|金进指数基金|指数基金@?|基金进阶|进阶理财|昨日收益更新|今日收益更新|金额\/占比排序|金额占比排序|占比排序|灵活取用|基金|定投|金选|金进|理财|指数|进阶|稳健|热点|新发|限购|去看看|园|>|›|@|®|©|🎯|◎)/g;
 
 const PROMO_BANNER_RE =
-  /(起伏|震荡市|看看什么好|正收益|平滑波动|去看看|猜你喜欢|精选好基|大家都在买|新手入门|理财小课堂|立即查看|一键配置)/;
+  /(起伏|震荡市|看看什么好|正收益|平滑波动|去看看|猜你喜欢|精选好基|大家都在买|新手入门|理财小课堂|立即查看|一键配置|本页面非任何法律文件|投资前请阅读)/;
 
 const AUX_BELOW_ANCHOR_RE =
-  /^(占比|昨日收益更新|今日收益更新|收益已更新|净值已更新|更新中|T\+\d|待确认|在途)/;
+  /^(占比|占此|昨日收益更新|今日收益更新|收益已更新|净值已更新|更新中|T\+\d|待确认|在途)/;
 
 const CASH_TAG_OR_NAME_RE = /(灵活取用|余额宝|零钱通|朝朝宝|天天宝|小金库|现金宝)/;
+
+/**
+ * Matches card bottom-edge ratio anchor lines like:
+ * `占比 10.30%`, `占比10.30%`, `占此 10.30%`, `古比10.30%`, etc.
+ */
+const RATIO_ANCHOR_RE = /[占古店]\s*[比此]\s*\d+(?:[.,。]\d+)?\s*%?/i;
 
 const HEADER_KEYWORDS: Array<{ role: HeaderColumnRole; re: RegExp }> = [
   { role: 'daily_profit', re: /(昨日收益|当日收益|日收益|今日收益|昨日盈亏|当日盈亏|今日盈亏)/ },
@@ -173,7 +201,7 @@ export function isTagLine(text: string): boolean {
   const remainder = t.replace(TAG_LINE_STRIP_RE, '');
   TAG_LINE_STRIP_RE.lastIndex = 0;
   if (remainder.length === 0) return true;
-  if (remainder.length <= 1 && t.length >= 4 && /(基金|进阶|定投|金选|指数|理财)/.test(t)) {
+  if (remainder.length <= 2 && t.length >= 4 && /(基金|进阶|定投|金选|金进|指数|理财)/.test(t)) {
     return true;
   }
   return false;
@@ -185,13 +213,13 @@ export function isTagOrPromoNoise(text: string): boolean {
   if (NOISE_EXACT_OR_PATTERN.test(t)) return true;
   if (AUX_BELOW_ANCHOR_RE.test(t)) return true;
   if (PROMO_BANNER_RE.test(t)) return true;
-  if (/^占比\s*[\d.]*%?/.test(t)) return true;
+  if (RATIO_ANCHOR_RE.test(t)) return true;
   if (isTagLine(t)) return true;
   return false;
 }
 
 /**
- * 2. Clean common ML Kit QDII OCR typos WITHOUT inventing suffixes for suffix-less funds!
+ * Clean common ML Kit QDII OCR typos WITHOUT inventing suffixes for suffix-less funds!
  */
 export function cleanOcrFundName(raw: string): string {
   let s = raw
@@ -202,9 +230,11 @@ export function cleanOcrFundName(raw: string): string {
     .trim();
 
   // Fix (QDIDC / QDIDC / (QDI)C / QDI)C -> (QDII)C, (QDIDA / (QDI)A / QDI)A -> (QDII)A, (DII)A -> (QDII)A
+  // Guard: never let QDI eat the second 'I' of an already-valid '(QDII)'.
   s = s.replace(/\(?\s*QDID\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
-  s = s.replace(/\(?\s*QDII[I1l|]*\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
-  s = s.replace(/\(?\s*QDI\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
+  s = s.replace(/\(?\s*QDII[1l|]*\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
+  s = s.replace(/\(?\s*QDI\s*\)\s*([ACEHIY])/gi, '(QDII)$1');
+  s = s.replace(/\(?\s*QDI\s*([ACEHY])/gi, '(QDII)$1');
   s = s.replace(/\(\s*Q?DII\s*\)\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(\s*DII\s*\)\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(QDII\)\s*-\s*LOF/gi, '(QDII-LOF)');
@@ -268,12 +298,12 @@ function looksLikeFundNameText(text: string): boolean {
   if (t.length < 2) return false;
   if (isPureNumericOrPct(t)) return false;
   if (isTagOrPromoNoise(t)) return false;
-  if (/^(昨日|今日|当日|累计|更新|净值|已更新|限购|在途|占比|名称\/金额|金额\/占比)/.test(t)) return false;
+  if (/^(昨日|今日|当日|累计|更新|净值|已更新|限购|在途|占比|占此|名称\/金额|金额\/占比)/.test(t)) return false;
   return /[\u4e00-\u9fa5]/.test(t);
 }
 
 /**
- * Filter noise boxes (used by callers/tests that inspect filtered counts).
+ * Filter noise boxes (helper for callers/tests inspecting filtered counts).
  */
 export function filterNoiseBoxes(boxes: NormalizedOcrBox[]): {
   kept: NormalizedOcrBox[];
@@ -309,7 +339,6 @@ export function detectHeaderColumns(boxes: NormalizedOcrBox[]): DetectedHeader |
   for (const box of boxes) {
     const t = box.text.replace(/\s+/g, '');
     if (t.length > 10) continue;
-    // Special compound label "名称/金额" maps cleanly to 'name' column anchor
     if (/名称\/金额/.test(t)) {
       candidateBoxes.push({ box, role: 'name' });
       continue;
@@ -324,7 +353,6 @@ export function detectHeaderColumns(boxes: NormalizedOcrBox[]): DetectedHeader |
 
   if (candidateBoxes.length === 0) return null;
 
-  // Group into horizontal header bands
   const bands: Array<Array<{ box: NormalizedOcrBox; role: HeaderColumnRole }>> = [];
   for (const cand of candidateBoxes.sort((a, b) => a.box.cy - b.box.cy)) {
     const band = bands.find((b) => Math.abs(b[0].box.cy - cand.box.cy) < 0.032);
@@ -394,7 +422,6 @@ function buildColumnBuckets(header: DetectedHeader | null): {
   const total = header.columns.find((c) => c.role === 'total_profit');
 
   if (daily && hold && total) {
-    // Use midpoints between adjacent profit column centers, with left edge of daily as amount boundary
     const amountMaxX = Math.max(0.24, Math.min(0.36, daily.nx1 - 0.03));
     const dailyMaxX = (daily.cx + hold.cx) / 2;
     const holdMaxX = (hold.cx + total.cx) / 2;
@@ -422,10 +449,6 @@ interface VisualLine {
   maxH: number;
 }
 
-/**
- * Group boxes into visual horizontal lines:
- * same line if vertical interval overlaps OR |cy1 - cy2| <= max(h1, h2) * 0.85.
- */
 function groupIntoVisualLines(boxes: NormalizedOcrBox[]): VisualLine[] {
   const sorted = [...boxes].sort((a, b) => a.cy - b.cy || a.nx1 - b.nx1);
   const lines: VisualLine[] = [];
@@ -460,13 +483,47 @@ function groupIntoVisualLines(boxes: NormalizedOcrBox[]): VisualLine[] {
   return lines.sort((a, b) => a.cy - b.cy);
 }
 
+function computeMedianRowHeight(boxes: NormalizedOcrBox[]): number {
+  const heights = boxes
+    .map((b) => b.nh)
+    .filter((h) => h > 0.005 && h < 0.08)
+    .sort((a, b) => a - b);
+  if (heights.length === 0) return 0.02;
+  const mid = Math.floor(heights.length / 2);
+  return heights.length % 2 === 0 ? (heights[mid - 1] + heights[mid]) / 2 : heights[mid];
+}
+
+function formatSliceDebugText(slices: SliceDebugEntry[], discardedTailCount: number): string {
+  const lines = slices.map((s) => {
+    const range = `[y=${s.topY.toFixed(3)}..${s.bottomY.toFixed(3)}]`;
+    if (s.status === 'cash_skipped') {
+      return `切片#${s.index} ${range} (${s.anchorText}) -> 已跳过现金类: ${s.fundName || s.reason || ''}`;
+    }
+    if (s.status === 'empty_skipped') {
+      return `切片#${s.index} ${range} (${s.anchorText}) -> 跳过(${s.reason || '无有效字段'})`;
+    }
+    const n = s.numbers;
+    const numsStr = n
+      ? `金额=${n.amount ?? 'null'} | 日=${n.daily ?? 'null'} | 持=${n.hold ?? 'null'} | 累=${n.total ?? 'null'}${n.rate ? ` (${n.rate})` : ''}`
+      : '';
+    return `切片#${s.index} ${range} (${s.anchorText}) -> ${s.fundName} | ${numsStr}`;
+  });
+  if (discardedTailCount > 0) {
+    lines.push(`底部丢弃: 最后一个「占比」锚点以下共丢弃 ${discardedTailCount} 个残余框`);
+  }
+  return lines.join('\n');
+}
+
 /**
- * Pure-local 4-column Alipay 「全部持有」 screenshot parser:
- * - Zero API Key, zero cloud LLM calls
- * - Drops everything above `名称/金额` header (status bar, nav bar, half-clipped icons)
- * - Uses 4 fixed X buckets (NEVER left-to-right array counting!), so empty columns like 余额宝 stay `null`
- * - Clusters fixed 4-layer card: `名称行 -> 标签行 -> 数值行 -> 占比/更新/收益率行`
- * - Cleans `QDIDC` / `QDIDA` / `(DII)A` typos without inventing missing A/C suffixes
+ * Pure-local Alipay 「全部持有」 screenshot parser using `占比 X.XX%` bottom-edge horizontal slicing:
+ * 1. Lock `headerBottomY` from the table header row; discard everything above it.
+ * 2. Find every left-aligned (`nx1 < 0.35`) `占比 X.XX%` anchor line below `headerBottomY`,
+ *    slice vertically into strictly non-overlapping cards `(prevBottomY, anchorY[i] + medianRowH * 0.6]`,
+ *    and discard ALL residual text below the last `占比` anchor (half-clipped bottom titles / legal footer).
+ * 3. Inside each slice independently:
+ *    - If any text contains `余额宝` / `灵活取用`, skip the ENTIRE slice as cash (zero leaking!).
+ *    - Top-down lock fund name (first valid non-numeric, non-tag line; joins wrapped 2nd title line).
+ *    - Extract numeric row above `占比` strictly using the 4 fixed X buckets (never left-to-right shifting).
  */
 export function parseOcrLayout(
   rawBoxes: OcrTextBox[],
@@ -477,20 +534,15 @@ export function parseOcrLayout(
   const header = detectHeaderColumns(normalized);
   const { buckets, usedFallbackBuckets } = buildColumnBuckets(header);
 
-  // Drop EVERYTHING strictly above the header row (status bar, nav bar, clipped top text!)
+  const headerBottomY = header ? header.headerY + 0.004 : 0.08;
+
+  // Step 1A: Discard everything above headerBottomY
   let removedCount = 0;
   const bodyBoxes: NormalizedOcrBox[] = [];
   for (const b of normalized) {
-    if (header) {
-      if (b.cy <= header.headerY + 0.004) {
-        removedCount += 1;
-        continue;
-      }
-    } else {
-      if (b.cy < 0.08 || b.cy > 0.94) {
-        removedCount += 1;
-        continue;
-      }
+    if (b.cy <= headerBottomY) {
+      removedCount += 1;
+      continue;
     }
     bodyBoxes.push(b);
   }
@@ -503,117 +555,196 @@ export function parseOcrLayout(
       normalizedBoxes: normalized,
       rows: [],
       filteredNoiseCount: removedCount,
+      sliceCount: 0,
+      skippedCashCount: 0,
+      discardedTailBoxCount: 0,
+      sliceLogs: [],
+      sliceDebugText: '表头以下无有效识别框',
     };
   }
 
-  const lines = groupIntoVisualLines(bodyBoxes);
+  // Step 1B: Find left-aligned (`nx1 < 0.35`) `占比 X.XX%` bottom-edge card anchors
+  const rawAnchors = bodyBoxes
+    .filter((b) => b.nx1 < 0.35 && RATIO_ANCHOR_RE.test(b.text.replace(/\s+/g, '')))
+    .sort((a, b) => a.cy - b.cy);
 
-  // Identify numeric anchor rows strictly using the 4 fixed X buckets:
-  // Must have an unsigned positive number (not %) in Bucket 1 [0, amountMaxX)
-  // AND at least one monetary token (number or `--`) in Buckets 2..4.
-  const anchorMeta = new Map<
-    number,
-    {
-      amount: number;
-      daily: number | null;
-      hold: number | null;
-      total: number | null;
-      numBoxes: NormalizedOcrBox[];
+  const anchors: NormalizedOcrBox[] = [];
+  for (const cand of rawAnchors) {
+    const prev = anchors[anchors.length - 1];
+    if (prev && Math.abs(cand.cy - prev.cy) < 0.025) {
+      if (cand.confidence > prev.confidence || cand.text.length > prev.text.length) {
+        anchors[anchors.length - 1] = cand;
+      }
+      continue;
     }
-  >();
+    anchors.push(cand);
+  }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  const medianRowH = computeMedianRowHeight(bodyBoxes);
+
+  if (anchors.length === 0) {
+    return {
+      header,
+      buckets,
+      usedFallbackBuckets,
+      normalizedBoxes: normalized,
+      rows: [],
+      filteredNoiseCount: removedCount,
+      sliceCount: 0,
+      skippedCashCount: 0,
+      discardedTailBoxCount: bodyBoxes.length,
+      sliceLogs: [],
+      sliceDebugText: '未检测到「占比 X.XX%」卡片底边锚点',
+    };
+  }
+
+  // Build strictly non-overlapping vertical slices
+  const slicesDef = anchors.map((anchor, i) => {
+    const rawBottom = anchor.ny2 + medianRowH * 0.6;
+    const nextAnchor = anchors[i + 1];
+    const bottomY = nextAnchor
+      ? Math.min(rawBottom, Math.max(anchor.ny2, nextAnchor.ny1 - 0.015))
+      : rawBottom;
+    return {
+      index: i,
+      anchor,
+      topY: headerBottomY,
+      bottomY,
+    };
+  });
+  for (let i = 1; i < slicesDef.length; i++) {
+    slicesDef[i].topY = slicesDef[i - 1].bottomY;
+  }
+
+  const lastSliceBottomY = slicesDef[slicesDef.length - 1].bottomY;
+  const discardedTailBoxCount = bodyBoxes.filter((b) => b.cy > lastSliceBottomY).length;
+  removedCount += discardedTailBoxCount;
+
+  const rows: ParsedOcrFundRow[] = [];
+  const sliceLogs: SliceDebugEntry[] = [];
+  let skippedCashCount = 0;
+
+  // Step 2: Parse each slice completely independently
+  for (const sdef of slicesDef) {
+    const sliceBoxes = bodyBoxes.filter((b) => b.cy > sdef.topY && b.cy <= sdef.bottomY);
+    if (sliceBoxes.length === 0) {
+      sliceLogs.push({
+        index: sdef.index,
+        topY: sdef.topY,
+        bottomY: sdef.bottomY,
+        anchorText: sdef.anchor.text,
+        status: 'empty_skipped',
+        reason: '切片内无文字框',
+      });
+      continue;
+    }
+
+    // Whole-slice cash filter: `余额宝` or `灵活取用` anywhere in this slice -> drop ENTIRE slice!
+    const cashHit = sliceBoxes.find((b) => CASH_TAG_OR_NAME_RE.test(b.text.replace(/\s+/g, '')));
+    if (cashHit) {
+      skippedCashCount += 1;
+      const cashLabel = sliceBoxes.find((b) => /余额宝|零钱通|朝朝宝|天天宝|小金库|现金宝/.test(b.text))?.text || cashHit.text;
+      sliceLogs.push({
+        index: sdef.index,
+        topY: sdef.topY,
+        bottomY: sdef.bottomY,
+        anchorText: sdef.anchor.text,
+        status: 'cash_skipped',
+        fundName: cashLabel.trim(),
+        reason: '现金类整片跳过',
+      });
+      continue;
+    }
+
+    const lines = groupIntoVisualLines(sliceBoxes);
+
+    // Find the `占比` anchor visual line inside this slice
+    const anchorLineIdx = lines.findIndex((l) =>
+      l.boxes.some((b) => b === sdef.anchor || (b.nx1 < 0.35 && RATIO_ANCHOR_RE.test(b.text.replace(/\s+/g, ''))))
+    );
+    const ratioLine = anchorLineIdx >= 0 ? lines[anchorLineIdx] : null;
+
+    // Extract optional holding return rate (`%` token inside Bucket 2 on the ratio line or right below numeric row)
+    let holdProfitRate: string | null = null;
+    if (ratioLine) {
+      for (const bx of ratioLine.boxes) {
+        const pctMatch = bx.text.replace(/\s+/g, '').match(/^([+-]?\d+(?:\.\d+)?%)$/);
+        if (pctMatch && getBucketIndex(bx.cx, buckets) === 2) {
+          holdProfitRate = pctMatch[1];
+        }
+      }
+    }
+
+    // Step 2B: Find numeric row strictly above the `占比` line (excluding `%` and `占比`)
+    let numericLineIdx = -1;
     let amount: number | null = null;
     let daily: number | null = null;
     let hold: number | null = null;
     let total: number | null = null;
-    let hasRightToken = false;
-    const numBoxes: NormalizedOcrBox[] = [];
+    let numBoxes: NormalizedOcrBox[] = [];
 
-    for (const b of line.boxes) {
-      const compact = b.text.replace(/\s+/g, '');
-      if (compact.includes('%')) continue; // strictly exclude percentages from numeric buckets
-      if (/^占比/.test(compact)) continue;
+    const searchEnd = anchorLineIdx >= 0 ? anchorLineIdx : lines.length;
+    for (let li = searchEnd - 1; li >= 0; li--) {
+      const line = lines[li];
+      let candAmount: number | null = null;
+      let candDaily: number | null = null;
+      let candHold: number | null = null;
+      let candTotal: number | null = null;
+      let hasRightToken = false;
+      const candBoxes: NormalizedOcrBox[] = [];
 
-      const bucket = getBucketIndex(b.cx, buckets);
-      const val = parseNumberStrict(b.text);
-      const isDash = /^--+$/.test(compact);
+      for (const b of line.boxes) {
+        const compact = b.text.replace(/\s+/g, '');
+        if (compact.includes('%')) continue;
+        if (RATIO_ANCHOR_RE.test(compact)) continue;
 
-      if (bucket === 0) {
-        if (val !== null && val > 0 && !hasExplicitSign(b.text) && !/^\d{6}$/.test(compact)) {
-          amount = val;
-          numBoxes.push(b);
-        }
-      } else if (val !== null || isDash) {
-        hasRightToken = true;
-        numBoxes.push(b);
-        if (val !== null) {
-          if (bucket === 1 && daily === null) daily = val;
-          else if (bucket === 2 && hold === null) hold = val;
-          else if (bucket === 3 && total === null) total = val;
+        const bucket = getBucketIndex(b.cx, buckets);
+        const val = parseNumberStrict(b.text);
+        const isDash = /^--+$/.test(compact);
+
+        if (bucket === 0) {
+          if (val !== null && val > 0 && !hasExplicitSign(b.text) && !/^\d{6}$/.test(compact)) {
+            candAmount = val;
+            candBoxes.push(b);
+          }
+        } else if (val !== null || isDash) {
+          hasRightToken = true;
+          candBoxes.push(b);
+          if (val !== null) {
+            if (bucket === 1 && candDaily === null) candDaily = val;
+            else if (bucket === 2 && candHold === null) candHold = val;
+            else if (bucket === 3 && candTotal === null) candTotal = val;
+          }
         }
       }
-    }
 
-    if (amount !== null && amount > 0 && hasRightToken) {
-      anchorMeta.set(i, { amount, daily, hold, total, numBoxes });
-    }
-  }
-
-  const anchorIndices = Array.from(anchorMeta.keys()).sort((a, b) => a - b);
-  const rows: ParsedOcrFundRow[] = [];
-
-  for (let idx = 0; idx < anchorIndices.length; idx++) {
-    const anchorIdx = anchorIndices[idx];
-    const prevAnchorIdx = idx > 0 ? anchorIndices[idx - 1] : -1;
-    const nextAnchorIdx = idx + 1 < anchorIndices.length ? anchorIndices[idx + 1] : lines.length;
-    const meta = anchorMeta.get(anchorIdx)!;
-    const anchorLine = lines[anchorIdx];
-
-    // Step A: Walk UPWARD to skip & record tag lines, then bind the nearest fund name line
-    const tags: string[] = [];
-    const nameBoxes: NormalizedOcrBox[] = [];
-
-    for (let k = anchorIdx - 1; k > prevAnchorIdx; k--) {
-      const upper = lines[k];
-      if (anchorLine.topY - upper.bottomY > 0.14) break;
-      const joined = upper.boxes.map((b) => b.text).join(' ').trim();
-      const compact = joined.replace(/\s+/g, '');
-
-      if (PROMO_BANNER_RE.test(compact)) continue;
-      if (/^占比/.test(compact) || AUX_BELOW_ANCHOR_RE.test(compact)) continue;
-      if (/^[+-]?\d+(?:\.\d+)?%$/.test(compact)) continue;
-      if (NOISE_EXACT_OR_PATTERN.test(compact)) continue;
-
-      if (isTagLine(compact)) {
-        tags.push(joined);
-        continue;
-      }
-
-      const leftNameCandidates = upper.boxes.filter((b) => b.nx1 < 0.55 && looksLikeFundNameText(b.text));
-      if (leftNameCandidates.length > 0) {
-        nameBoxes.push(...leftNameCandidates);
+      if (candAmount !== null && candAmount > 0 && (hasRightToken || candBoxes.length >= 2)) {
+        numericLineIdx = li;
+        amount = candAmount;
+        daily = candDaily;
+        hold = candHold;
+        total = candTotal;
+        numBoxes = candBoxes;
         break;
       }
     }
 
-    if (nameBoxes.length === 0) continue; // Discard orphan numeric rows with no fund name
+    if (amount === null || amount <= 0) {
+      sliceLogs.push({
+        index: sdef.index,
+        topY: sdef.topY,
+        bottomY: sdef.bottomY,
+        anchorText: sdef.anchor.text,
+        status: 'empty_skipped',
+        reason: '切片内未找到有效金额数值行',
+      });
+      continue;
+    }
 
-    // Step B: Downward absorb aux row (`占比 X.XX%`, `今日收益更新`, `%` return rate under hold_profit)
-    const auxBoxes: NormalizedOcrBox[] = [];
-    let holdProfitRate: string | null = null;
-    for (let m = anchorIdx + 1; m < nextAnchorIdx; m++) {
-      const below = lines[m];
-      if (below.topY - anchorLine.bottomY > 0.045) break;
-      const joined = below.boxes.map((b) => b.text).join(' ').replace(/\s+/g, '');
-      if (
-        /^占比/.test(joined) ||
-        AUX_BELOW_ANCHOR_RE.test(joined) ||
-        below.boxes.every((b) => /占比|更新|%/.test(b.text))
-      ) {
-        auxBoxes.push(...below.boxes);
-        for (const bx of below.boxes) {
+    // Also check lines between numericLineIdx and ratioLine for holdProfitRate if not on ratioLine
+    if (!holdProfitRate && numericLineIdx >= 0) {
+      for (let li = numericLineIdx + 1; li < lines.length; li++) {
+        for (const bx of lines[li].boxes) {
           const pctMatch = bx.text.replace(/\s+/g, '').match(/^([+-]?\d+(?:\.\d+)?%)$/);
           if (pctMatch && getBucketIndex(bx.cx, buckets) === 2) {
             holdProfitRate = pctMatch[1];
@@ -622,7 +753,55 @@ export function parseOcrLayout(
       }
     }
 
-    // Step C: Clean fund name (fix QDIDC / QDIDA / (DII)A, preserve suffix-less funds!)
+    // Step 2C: Top-down fund name lock (completely bypasses badge typos like 金选指数基金🎯!)
+    const upperLimit = numericLineIdx >= 0 ? numericLineIdx : searchEnd;
+    const tags: string[] = [];
+    const nameBoxes: NormalizedOcrBox[] = [];
+
+    for (let li = 0; li < upperLimit; li++) {
+      const line = lines[li];
+      const joined = line.boxes.map((b) => b.text).join(' ').trim();
+      const compact = joined.replace(/\s+/g, '');
+
+      if (PROMO_BANNER_RE.test(compact)) continue;
+      if (isTagLine(compact)) {
+        tags.push(joined);
+        continue;
+      }
+      if (isPureNumericOrPct(compact)) continue;
+
+      const leftNameCandidates = line.boxes.filter((b) => b.nx1 < 0.65 && looksLikeFundNameText(b.text));
+      if (leftNameCandidates.length > 0) {
+        if (nameBoxes.length === 0) {
+          nameBoxes.push(...leftNameCandidates);
+          // Optional: join wrapped 2nd title line if it appears BEFORE any tag line and looks like fund name continuation
+          continue;
+        }
+        // Only concatenate a 2nd line if NO tag line has been seen yet and it has no tag keywords
+        if (
+          tags.length === 0 &&
+          !/(基金|进阶|定投|金选|金进|指数基金)/.test(compact) &&
+          leftNameCandidates.every((b) => b.nx1 < 0.55)
+        ) {
+          nameBoxes.push(...leftNameCandidates);
+          break;
+        }
+        break;
+      }
+    }
+
+    if (nameBoxes.length === 0) {
+      sliceLogs.push({
+        index: sdef.index,
+        topY: sdef.topY,
+        bottomY: sdef.bottomY,
+        anchorText: sdef.anchor.text,
+        status: 'empty_skipped',
+        reason: '切片内未锁定有效基金名称',
+      });
+      continue;
+    }
+
     const rawName = nameBoxes.map((b) => b.text.trim()).join('');
     let fundCode = '';
     const codeMatch = rawName.match(FUND_CODE_RE);
@@ -630,13 +809,7 @@ export function parseOcrLayout(
     const cleanedName = cleanOcrFundName(rawName.replace(FUND_CODE_RE, ''));
     const shareClass = extractShareClass(cleanedName);
 
-    // Step D: Cash detection (`余额宝` or tag containing `灵活取用`)
-    const isCash =
-      CASH_TAG_OR_NAME_RE.test(cleanedName) ||
-      tags.some((t) => CASH_TAG_OR_NAME_RE.test(t));
-    const assetType: 'fund' | 'cash' = isCash ? 'cash' : 'fund';
-
-    const confSources = [...nameBoxes, ...meta.numBoxes];
+    const confSources = [...nameBoxes, ...numBoxes];
     const confValues = confSources.map((b) => b.confidence).filter((c) => Number.isFinite(c));
     const minConf = confValues.length > 0 ? Math.min(...confValues) : 0.85;
     const avgConf = confValues.length > 0 ? confValues.reduce((a, b) => a + b, 0) / confValues.length : 0.85;
@@ -646,20 +819,30 @@ export function parseOcrLayout(
       fund_name: cleanedName,
       fund_code: fundCode,
       share_class: shareClass,
-      asset_type: assetType,
-      hold_amount: meta.amount,
-      daily_profit: meta.daily,
-      hold_profit: meta.hold, // Strictly null when Bucket 3 is empty (e.g. 余额宝)!
-      total_profit: meta.total,
+      asset_type: 'fund',
+      hold_amount: amount,
+      daily_profit: daily,
+      hold_profit: hold, // Strictly null when Bucket 2 is empty
+      total_profit: total,
       hold_profit_rate: holdProfitRate,
       shares: null,
       avg_cost: null,
       confidence: finalConf,
       lowConfidence: finalConf < 0.78,
-      profitMissing: meta.hold === null,
-      amountMissing: meta.amount <= 0,
+      profitMissing: hold === null,
+      amountMissing: amount <= 0,
       tags,
-      rawTexts: [...nameBoxes, ...meta.numBoxes, ...auxBoxes].map((b) => b.text),
+      rawTexts: [...nameBoxes, ...numBoxes, ...(ratioLine?.boxes || [])].map((b) => b.text),
+    });
+
+    sliceLogs.push({
+      index: sdef.index,
+      topY: sdef.topY,
+      bottomY: sdef.bottomY,
+      anchorText: sdef.anchor.text,
+      status: 'fund',
+      fundName: cleanedName,
+      numbers: { amount, daily, hold, total, rate: holdProfitRate },
     });
   }
 
@@ -670,5 +853,10 @@ export function parseOcrLayout(
     normalizedBoxes: normalized,
     rows,
     filteredNoiseCount: removedCount,
+    sliceCount: slicesDef.length,
+    skippedCashCount,
+    discardedTailBoxCount,
+    sliceLogs,
+    sliceDebugText: formatSliceDebugText(sliceLogs, discardedTailBoxCount),
   };
 }

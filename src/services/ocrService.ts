@@ -502,12 +502,25 @@ function formatRawBoxesDebug(
   return [header, ...lines].join('\n');
 }
 
+function scoreOcrItemCompleteness(it: OcrParsedItem): number {
+  let score = 0;
+  if (/^\d{6}$/.test(it.fundCode)) score += 3;
+  if (!it.profitMissing) score += 2;
+  if (it.marketValue > 0) score += 2;
+  if (it.dailyProfitHint !== null && it.dailyProfitHint !== undefined) score += 1;
+  if (it.totalProfitHint !== null && it.totalProfitHint !== undefined) score += 1;
+  if (it.holdProfitRate) score += 0.5;
+  score += Math.min(1, Math.max(0, it.confidence));
+  return score;
+}
+
 function dedupeLocalOcrItems(items: OcrParsedItem[]): OcrParsedItem[] {
   const map = new Map<string, OcrParsedItem>();
   for (const it of items) {
     const cleanName = cleanOcrFundName(it.fundName).toUpperCase();
     const key = /^\d{6}$/.test(it.fundCode) ? `CODE:${it.fundCode}` : `NAME:${cleanName}`;
-    if (!map.has(key)) {
+    const existing = map.get(key);
+    if (!existing || scoreOcrItemCompleteness(it) > scoreOcrItemCompleteness(existing)) {
       map.set(key, it);
     }
   }
@@ -517,8 +530,8 @@ function dedupeLocalOcrItems(items: OcrParsedItem[]): OcrParsedItem[] {
 /**
  * 100% pure-local, zero API Key, zero cloud LLM batch offline OCR pipeline:
  * 1. ML Kit Chinese Bundled OCR (Line-level bounding boxes + imageWidth/imageHeight)
- * 2. Pure 4-bucket fixed-X Alipay 「全部持有」 layout parser (`parseOcrLayout`)
- * 3. Dedupe across multiple screenshots preserving A/C/E share class coexistence
+ * 2. `占比 X.XX%`-anchored horizontal slicing parser (`parseOcrLayout`)
+ * 3. Multi-image dedupe keeping most complete record while preserving A/C/E & suffix-less coexistence
  * 4. Eastmoney FundSearch fuzzy matching with strict A/C/E suffix check & `qdii_global` classification
  */
 export async function recognizeHoldingsOfflineBatch(
@@ -540,18 +553,26 @@ export async function recognizeHoldingsOfflineBatch(
   const allParsed: OcrParsedItem[] = [];
   const headerLabels: string[] = [];
   let usedFallbackAny = false;
+  let totalSkippedCash = 0;
+  let totalSlices = 0;
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const tag = files.length > 1 ? `(${i + 1}/${files.length}) ` : '';
-    onProgress?.(`${tag}正在离线提取行级文字与 4 列坐标...`);
+    onProgress?.(`${tag}正在离线提取行级文字并按「占比」切片解析...`);
 
     const defaultAccount = inferAccountFromFileName(file.name, defaultAccountName);
     const ocrOut = await runOfflineChineseOcr(file);
     engine = ocrOut.engine || engine;
 
     const layout = parseOcrLayout(ocrOut.boxes, ocrOut.imageWidth, ocrOut.imageHeight);
-    rawParts.push(formatRawBoxesDebug(file.name, layout.normalizedBoxes));
+    totalSlices += layout.sliceCount;
+    totalSkippedCash += layout.skippedCashCount;
+
+    const sliceHeader = `=== ${file.name} 切片调试 (共 ${layout.sliceCount} 个切片 / 跳过现金 ${layout.skippedCashCount} / 丢弃底部残框 ${layout.discardedTailBoxCount}) ===`;
+    rawParts.push(
+      [sliceHeader, layout.sliceDebugText, '', formatRawBoxesDebug(file.name, layout.normalizedBoxes)].join('\n')
+    );
 
     if (layout.usedFallbackBuckets) usedFallbackAny = true;
     if (layout.header && headerLabels.length === 0) {
@@ -561,14 +582,13 @@ export async function recognizeHoldingsOfflineBatch(
     for (let idx = 0; idx < layout.rows.length; idx++) {
       const row = layout.rows[idx];
       const cleanedName = cleanOcrFundName(row.fund_name);
-      const isCash = row.asset_type === 'cash';
+      if (row.asset_type === 'cash') continue;
       allParsed.push({
         id: `ocr-local-${Date.now()}-${i}-${idx}`,
-        // Cash/money-market items (e.g. 余额宝) default unchecked so they don't mix into index funds
-        selected: !isCash && !row.amountMissing,
+        selected: !row.amountMissing,
         fundName: cleanedName,
         fundCode: row.fund_code,
-        marketType: isCash ? 'bond' : inferMarketType(cleanedName, row.fund_code),
+        marketType: inferMarketType(cleanedName, row.fund_code),
         accountName: defaultAccount,
         marketValue: row.hold_amount ?? 0,
         holdingProfit: row.hold_profit ?? 0,
@@ -576,7 +596,7 @@ export async function recognizeHoldingsOfflineBatch(
         dailyProfitHint: row.daily_profit,
         totalProfitHint: row.total_profit,
         holdProfitRate: row.hold_profit_rate,
-        assetType: row.asset_type,
+        assetType: 'fund',
         confidence: row.confidence,
       });
     }
@@ -586,17 +606,16 @@ export async function recognizeHoldingsOfflineBatch(
 
   if (allParsed.length === 0) {
     throw new OfflineOcrBatchError(
-      '离线 OCR 已识别到文字，但未解析出有效持仓行。可展开下方「查看/复制原始识别框」排查截图排版或是否裁切过多。',
+      '离线 OCR 已识别到文字，但未解析出有效持仓行。可展开下方「查看/复制原始 ML Kit 切片调试日志」排查截图排版或是否裁切了「占比」。',
       rawBoxDebugText
     );
   }
 
   const deduped = dedupeLocalOcrItems(allParsed);
 
-  onProgress?.(`正在为 ${deduped.length} 项记录匹配东财 6 位代码与 A/C 份额...`);
+  onProgress?.(`正在为 ${deduped.length} 只基金匹配东财 6 位代码与 A/C 份额...`);
   const matchedItems = await Promise.all(
     deduped.map(async (item): Promise<OcrParsedItem> => {
-      if (item.assetType === 'cash') return item;
       const targetClass = extractShareClass(item.fundName);
       const matched = await matchFundCodeWithShareClass(item.fundName, item.fundCode);
       const classMismatch = Boolean(
@@ -615,10 +634,9 @@ export async function recognizeHoldingsOfflineBatch(
     })
   );
 
-  const fundCount = matchedItems.filter((i) => i.assetType !== 'cash').length;
-  const cashCount = matchedItems.filter((i) => i.assetType === 'cash').length;
-  const missingProfitCount = matchedItems.filter((i) => i.assetType !== 'cash' && i.profitMissing).length;
-  const missingCodeCount = matchedItems.filter((i) => i.assetType !== 'cash' && !i.fundCode).length;
+  const fundCount = matchedItems.length;
+  const missingProfitCount = matchedItems.filter((i) => i.profitMissing).length;
+  const missingCodeCount = matchedItems.filter((i) => !i.fundCode).length;
   const lowConfCount = matchedItems.filter((i) => i.confidence < 0.78).length;
 
   const headerNote =
@@ -635,8 +653,8 @@ export async function recognizeHoldingsOfflineBatch(
     items: matchedItems,
     engine,
     rawBoxDebugText,
-    rawHint: `100% 本地离线 OCR（${engine}）合并 ${files.length} 张截图：${fundCount} 只基金${
-      cashCount > 0 ? ` + ${cashCount} 项现金（已默认取消勾选）` : ''
+    rawHint: `100% 本地离线 OCR（${engine}）合并 ${files.length} 张截图（${totalSlices} 切片）：${fundCount} 只基金${
+      totalSkippedCash > 0 ? `，已剔除 ${totalSkippedCash} 项现金类` : ''
     } · ${headerNote}${alerts.length > 0 ? ` · 请重点核对：${alerts.join('、')}` : ''}`,
   };
 }

@@ -1658,11 +1658,11 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                       onClick={() => setShowDebugTexts((v) => !v)}
                       className="text-left flex-1"
                     >
-                      {showDebugTexts ? '▾ 收起原始识别框' : '▸ 查看原始识别框（归一化 x, y, w, h）'}
+                      {showDebugTexts ? '▾ 收起原始 ML Kit 切片调试日志' : '▸ 查看/复制原始 ML Kit 切片调试日志'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void copyTextSafe('原始识别框', lastCoordText)}
+                      onClick={() => void copyTextSafe('切片调试日志', lastCoordText)}
                       className="shrink-0 px-2 py-0.5 rounded-full bg-white text-[#111111] border border-black/10 text-[9.5px] font-bold flex items-center gap-1"
                     >
                       <Copy className="w-2.5 h-2.5" />
