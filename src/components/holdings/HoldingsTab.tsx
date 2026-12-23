@@ -615,6 +615,9 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
         onQuickBuy={(h: Holding) =>
           onOpenQuickAction({ mode: 'buy', fundCode: h.fundCode, accountId: h.accountId })
         }
+        onQuickAutoDca={(h: Holding) =>
+          onOpenQuickAction({ mode: 'auto_dca', fundCode: h.fundCode, accountId: h.accountId })
+        }
         onQuickSell={(h: Holding) =>
           onOpenQuickAction({ mode: 'sell', fundCode: h.fundCode, accountId: h.accountId })
         }

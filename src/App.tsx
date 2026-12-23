@@ -44,6 +44,7 @@ export default function App() {
   // auto-refresh silently every 60s while visible, and refresh when returning from background.
   useEffect(() => {
     let lastTrigger = Date.now();
+    useFundStore.getState().runAutoDcaPlans(undefined, { skipNavSync: true });
     void useFundStore.getState().refreshValuation();
 
     const triggerSilentRefresh = (minGapMs: number) => {
@@ -51,6 +52,7 @@ export default function App() {
       const now = Date.now();
       if (now - lastTrigger < minGapMs) return;
       lastTrigger = now;
+      useFundStore.getState().runAutoDcaPlans(undefined, { skipNavSync: true });
       void useFundStore.getState().refreshValuation({ silent: true });
     };
 

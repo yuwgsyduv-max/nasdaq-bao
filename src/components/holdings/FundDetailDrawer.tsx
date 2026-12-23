@@ -47,6 +47,7 @@ interface FundDetailDrawerProps {
   onClose: () => void;
   onQuickBuy: (holding: Holding) => void;
   onQuickSell: (holding: Holding) => void;
+  onQuickAutoDca?: (holding: Holding) => void;
 }
 
 export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
@@ -55,6 +56,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   onClose,
   onQuickBuy,
   onQuickSell,
+  onQuickAutoDca,
 }) => {
   const accounts = useFundStore((s) => s.accounts);
   const market = useFundStore((s) => s.market);
@@ -283,7 +285,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       fullHeight
       footer={
         holding ? (
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-4 gap-1.5">
             <button
               type="button"
               onClick={() => {
@@ -291,10 +293,25 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                 onClose();
                 window.setTimeout(() => onQuickBuy(target), 0);
               }}
-              className="col-span-2 py-3 rounded-full bg-[#111111] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95 transition"
+              className="py-3 rounded-full bg-[#111111] text-white text-[11px] font-bold flex items-center justify-center gap-1 active:scale-95 transition"
             >
-              <CalendarClock className="w-4 h-4 text-[#C7E96E]" />
-              定投打卡 / 加仓
+              <TrendingUp className="w-3.5 h-3.5 text-[#C7E96E]" />
+              手动加仓
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const target = holding;
+                onClose();
+                window.setTimeout(() => {
+                  if (onQuickAutoDca) onQuickAutoDca(target);
+                  else onQuickBuy(target);
+                }, 0);
+              }}
+              className="py-3 rounded-full bg-[#C7E96E] text-[#1D3B0A] text-[11px] font-bold flex items-center justify-center gap-1 active:scale-95 transition"
+            >
+              <CalendarClock className="w-3.5 h-3.5" />
+              设日定投
             </button>
             <button
               type="button"
@@ -303,7 +320,7 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                 onClose();
                 window.setTimeout(() => onQuickSell(target), 0);
               }}
-              className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition"
+              className="py-3 rounded-full bg-[#ECECE9] text-[#111111] text-[11px] font-semibold flex items-center justify-center gap-1 active:scale-95 transition"
             >
               <TrendingDown className="w-3.5 h-3.5" />
               减仓
@@ -311,8 +328,8 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => setPanel(panel === 'edit' ? 'overview' : 'edit')}
-              className={`py-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition ${
-                panel === 'edit' ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#ECECE9] text-[#111111]'
+              className={`py-3 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1 active:scale-95 transition ${
+                panel === 'edit' ? 'bg-[#111111] text-[#C7E96E]' : 'bg-[#ECECE9] text-[#111111]'
               }`}
             >
               <Pencil className="w-3.5 h-3.5" />

@@ -40,7 +40,8 @@ import {
   type FundSearchResult,
 } from '../services/marketApi';
 import { formatShortTime } from '../utils/format';
-import { getExpectedConfirmDate, inferBenchmarkId, inferMarketType, MARKET_META } from '../utils/marketRules';
+import { computeOrderSchedule, getExpectedConfirmDate, inferBenchmarkId, inferMarketType, MARKET_META } from '../utils/marketRules';
+import { buildAutoDcaIdempotencyKey, getDueAutoDcaDates } from '../utils/autoDca';
 
 interface ToastState {
   message: string;
@@ -120,6 +121,8 @@ interface FundStoreState {
     positionRatio?: number;
     purchaseLimitText?: string;
     note?: string;
+    source?: Transaction['source'];
+    idempotencyKey?: string;
   }) => string;
   sellHolding: (params: {
     holdingId: string;
@@ -163,7 +166,7 @@ interface FundStoreState {
     options?: { overwriteExisting?: boolean; onProgress?: (msg: string) => void }
   ) => Promise<{ importedCount: number; skippedCount: number }>;
 
-  // Plans
+  // Plans (Auto-DCA Engine)
   addPlan: (params: {
     fundCode: string;
     fundName: string;
@@ -174,7 +177,19 @@ interface FundStoreState {
     dayOfMonth?: number;
     amount: number;
     feeRate: number;
-  }) => void;
+    startDate?: string;
+    active?: boolean;
+  }) => string;
+  updatePlan: (
+    planId: string,
+    patch: Partial<
+      Pick<
+        AutoInvestPlan,
+        'amount' | 'feeRate' | 'frequency' | 'dayOfWeek' | 'dayOfMonth' | 'accountId' | 'startDate' | 'active'
+      >
+    >
+  ) => void;
+  runAutoDcaPlans: (todayOverride?: string, options?: { skipNavSync?: boolean }) => number;
   togglePlanActive: (planId: string) => void;
   deletePlan: (planId: string) => void;
   checkInPlan: (planId: string, asPending?: boolean) => void;
@@ -509,6 +524,8 @@ export const useFundStore = create<FundStoreState>()(
         const silent = Boolean(options?.silent);
         set({ isRefreshing: true, marketError: null });
 
+        // Silently backfill due auto-DCA trading-day orders before NAV sync so published DWJZ auto-confirms them immediately
+        get().runAutoDcaPlans(undefined, { skipNavSync: true });
         const navPromise = get().refreshOfficialNavs();
 
         try {
@@ -804,12 +821,14 @@ export const useFundStore = create<FundStoreState>()(
           feeRate: params.feeRate,
           nav: safeNav,
           shares: params.status === 'confirmed' && safeNav > 0 ? confirmedShares : 0,
+          source: params.source || 'manual',
+          idempotencyKey: params.idempotencyKey,
           note:
             params.note ||
             (params.status === 'pending'
               ? `在途待确认（预计 ${expectedConfirmDate.slice(5)} 确认）`
               : params.type === 'dca'
-                ? '定投打卡'
+                ? '自动定投'
                 : '手动加仓'),
         };
 
@@ -1368,7 +1387,7 @@ export const useFundStore = create<FundStoreState>()(
         let holdingId = existing?.id;
         if (!holdingId) {
           holdingId = `h-${params.fundCode}-${params.accountId}-${Date.now()}`;
-          const refNav = preset?.referenceNav ?? 1;
+          const refNav = preset?.referenceNav ?? 0;
           const navDate = preset?.navDate || getLatestWeekdayISO();
           set((s) => ({
             holdings: [
@@ -1392,14 +1411,18 @@ export const useFundStore = create<FundStoreState>()(
                 defaultFeeRate: params.feeRate,
                 purchaseLimitText: preset?.purchaseLimitText ?? '不限购',
                 lastDcaDate: null,
-                navUpdatedAt: `${navDate} 定投建仓`,
+                navUpdatedAt: `${navDate} 自动定投建仓`,
               },
             ],
           }));
         }
 
+        const today = formatDateISO(new Date());
+        const startDate = params.startDate || today;
+        const active = params.active !== undefined ? params.active : true;
+        const planId = `plan-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
         const plan: AutoInvestPlan = {
-          id: `plan-${Date.now()}`,
+          id: planId,
           holdingId,
           fundCode: params.fundCode,
           fundName: params.fundName,
@@ -1410,12 +1433,125 @@ export const useFundStore = create<FundStoreState>()(
           dayOfMonth: params.dayOfMonth,
           amount: params.amount,
           feeRate: params.feeRate,
-          active: true,
+          active,
+          startDate,
+          lastExecutedDate: null,
+          totalExecutedCount: 0,
           lastCheckInDate: null,
           totalCheckIns: 0,
         };
         set((s) => ({ plans: [plan, ...s.plans] }));
-        get().showToast(`已添加「${params.fundName}」定投计划`);
+        if (active && startDate <= today) {
+          get().runAutoDcaPlans(today);
+        }
+        get().showToast(`已创建「${params.fundName}」自动定投计划`);
+        return planId;
+      },
+
+      updatePlan: (planId, patch) => {
+        set((s) => ({
+          plans: s.plans.map((p) => (p.id === planId ? { ...p, ...patch } : p)),
+        }));
+        get().showToast('自动定投计划已更新（仅影响后续交易日）');
+      },
+
+      runAutoDcaPlans: (todayOverride, options) => {
+        const todayStr = todayOverride || formatDateISO(new Date());
+        const activePlans = get().plans.filter((p) => p.active);
+        if (activePlans.length === 0) return 0;
+
+        const existingKeys = new Set(
+          get()
+            .transactions.map((t) => t.idempotencyKey)
+            .filter((k): k is string => Boolean(k))
+        );
+
+        const newTxs: Transaction[] = [];
+        const planUpdates = new Map<string, { lastExecutedDate: string; addedCount: number }>();
+
+        for (const plan of activePlans) {
+          const dueDates = getDueAutoDcaDates(plan, todayStr);
+          if (dueDates.length === 0) continue;
+
+          const mt = plan.marketType || inferMarketType(plan.fundName, plan.fundCode);
+          let latestExec = plan.lastExecutedDate || plan.lastCheckInDate || '';
+          let addedCount = 0;
+
+          for (const tradeDate of dueDates) {
+            const idempotencyKey = buildAutoDcaIdempotencyKey(plan.id, tradeDate);
+            if (existingKeys.has(idempotencyKey)) {
+              if (tradeDate > latestExec) latestExec = tradeDate;
+              continue;
+            }
+            existingKeys.add(idempotencyKey);
+
+            const orderTime = `${tradeDate} 14:30`;
+            const schedule = computeOrderSchedule(orderTime, mt);
+            const fee = roundTo(plan.amount - plan.amount / (1 + Math.max(0, plan.feeRate)), 4);
+
+            newTxs.push({
+              id: `tx-dca-${plan.id}-${tradeDate}`,
+              holdingId: plan.holdingId,
+              fundCode: plan.fundCode,
+              fundName: plan.fundName,
+              accountId: plan.accountId,
+              marketType: mt,
+              type: 'dca',
+              status: 'pending',
+              date: tradeDate,
+              orderTime,
+              targetNavDate: tradeDate,
+              expectedConfirmDate: schedule.expectedConfirmDate,
+              confirmDate: schedule.expectedConfirmDate,
+              amount: plan.amount,
+              fee,
+              feeRate: plan.feeRate,
+              nav: 0,
+              shares: 0,
+              source: 'auto_dca',
+              idempotencyKey,
+              note: `自动定投（预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`,
+            });
+
+            if (tradeDate > latestExec) latestExec = tradeDate;
+            addedCount += 1;
+          }
+
+          if (addedCount > 0 || (latestExec && latestExec !== plan.lastExecutedDate)) {
+            planUpdates.set(plan.id, {
+              lastExecutedDate: latestExec || plan.lastExecutedDate || todayStr,
+              addedCount,
+            });
+          }
+        }
+
+        if (newTxs.length === 0 && planUpdates.size === 0) return 0;
+
+        set((s) => ({
+          transactions: newTxs.length > 0 ? [...newTxs.reverse(), ...s.transactions] : s.transactions,
+          plans: s.plans.map((p) => {
+            const upd = planUpdates.get(p.id);
+            if (!upd) return p;
+            return {
+              ...p,
+              lastExecutedDate: upd.lastExecutedDate,
+              totalExecutedCount: (p.totalExecutedCount ?? p.totalCheckIns ?? 0) + upd.addedCount,
+              lastCheckInDate: upd.lastExecutedDate,
+              totalCheckIns: (p.totalCheckIns ?? 0) + upd.addedCount,
+            };
+          }),
+          holdings: s.holdings.map((h) => {
+            const relatedPlan = activePlans.find((p) => p.holdingId === h.id && planUpdates.has(p.id));
+            if (!relatedPlan) return h;
+            const upd = planUpdates.get(relatedPlan.id)!;
+            return { ...h, lastDcaDate: upd.lastExecutedDate };
+          }),
+        }));
+
+        if (newTxs.length > 0 && !options?.skipNavSync) {
+          void get().refreshOfficialNavs();
+        }
+        return newTxs.length;
       },
 
       togglePlanActive: (planId) =>

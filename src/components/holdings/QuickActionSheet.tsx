@@ -15,12 +15,18 @@ import {
   Cpu,
   Copy,
   Loader2,
+  CalendarClock,
+  Pause,
+  Play,
+  Trash2,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
+import { FundPicker } from '../common/FundPicker';
 import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
 import { useFundStore } from '../../store/useFundStore';
 import { FUND_PRESETS } from '../../utils/fundCatalog';
 import { calculateBuyOrder, calculateSellOrder, formatDateISO } from '../../utils/finance';
+import { getNextAutoDcaDate } from '../../utils/autoDca';
 import {
   OCR_EXTRACTION_PROMPT,
   OfflineOcrBatchError,
@@ -33,9 +39,9 @@ import {
   inferMarketType,
   MARKET_META,
 } from '../../utils/marketRules';
-import type { MarketType, OcrParsedItem } from '../../types';
+import type { MarketType, OcrParsedItem, PlanFrequency } from '../../types';
 
-export type QuickActionMode = 'buy' | 'sell' | 'ocr';
+export type QuickActionMode = 'buy' | 'auto_dca' | 'sell' | 'ocr';
 
 interface QuickActionSheetProps {
   open: boolean;
@@ -55,26 +61,43 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const accounts = useFundStore((s) => s.accounts);
   const holdings = useFundStore((s) => s.holdings);
   const watchlist = useFundStore((s) => s.watchlist);
+  const plans = useFundStore((s) => s.plans);
   const activeAccountId = useFundStore((s) => s.activeAccountId);
 
   const addHoldingOrBuy = useFundStore((s) => s.addHoldingOrBuy);
   const sellHolding = useFundStore((s) => s.sellHolding);
+  const addPlan = useFundStore((s) => s.addPlan);
+  const togglePlanActive = useFundStore((s) => s.togglePlanActive);
+  const deletePlan = useFundStore((s) => s.deletePlan);
   const importOcrItems = useFundStore((s) => s.importOcrItems);
   const showToast = useFundStore((s) => s.showToast);
 
   const [mode, setMode] = useState<QuickActionMode>(initialMode);
 
-  // Buy / DCA state
+  // Manual Buy state
   const [search, setSearch] = useState('');
-  const [fundCode, setFundCode] = useState(defaultFundCode || FUND_PRESETS[0].code);
-  const [fundName, setFundName] = useState(FUND_PRESETS[0].name);
-  const [marketType, setMarketType] = useState<MarketType>(FUND_PRESETS[0].marketType);
+  const [fundCode, setFundCode] = useState(defaultFundCode || '');
+  const [fundName, setFundName] = useState('');
+  const [marketType, setMarketType] = useState<MarketType>('a_share');
   const [accountId, setAccountId] = useState(accounts[0]?.id || 'alipay');
   const [amount, setAmount] = useState(500);
-  const [nav, setNav] = useState(FUND_PRESETS[0].referenceNav.toFixed(4));
+  const [nav, setNav] = useState('');
   const [feeRatePct, setFeeRatePct] = useState('0.12');
   const [isPending, setIsPending] = useState(true);
   const [date, setDate] = useState(formatDateISO(new Date()));
+
+  // Auto-DCA creator state
+  const [dcaCode, setDcaCode] = useState(defaultFundCode || '');
+  const [dcaName, setDcaName] = useState('');
+  const [dcaMarketType, setDcaMarketType] = useState<MarketType>('qdii_us');
+  const [dcaAccountId, setDcaAccountId] = useState(accounts[0]?.id || 'alipay');
+  const [dcaFrequency, setDcaFrequency] = useState<PlanFrequency>('daily');
+  const [dcaDow, setDcaDow] = useState(4);
+  const [dcaDom, setDcaDom] = useState(15);
+  const [dcaAmount, setDcaAmount] = useState('100');
+  const [dcaFeePct, setDcaFeePct] = useState('0.12');
+  const [dcaStartDate, setDcaStartDate] = useState(formatDateISO(new Date()));
+  const [dcaActive, setDcaActive] = useState(true);
 
   // Sell state
   const [sellHoldingId, setSellHoldingId] = useState('');
@@ -170,11 +193,16 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
     const pad = (n: number) => String(n).padStart(2, '0');
     setOrderTime(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`);
     lastBuyCodeRef.current = defaultFundCode || '';
-    setDate(formatDateISO(now));
+    const nowStr = formatDateISO(now);
+    setDate(nowStr);
+    setDcaStartDate(nowStr);
     setSearch('');
-    setAccountId(
-      defaultAccountId || (activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || 'alipay')
-    );
+    const resolvedAcc =
+      defaultAccountId || (activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || 'alipay');
+    setAccountId(resolvedAcc);
+    setDcaAccountId(resolvedAcc);
+    setDcaFrequency('daily');
+    setDcaActive(true);
 
     if (defaultFundCode) {
       const existing = holdings.find((h) => h.fundCode === defaultFundCode);
@@ -182,12 +210,18 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       const preset = FUND_PRESETS.find((f) => f.code === defaultFundCode);
       const mt: MarketType = existing?.marketType || watch?.marketType || preset?.marketType || 'a_share';
       const meta = MARKET_META[mt] || MARKET_META.a_share;
+      const resolvedName = existing?.fundName || watch?.name || preset?.name || '';
+      const resolvedFee = ((existing?.defaultFeeRate ?? preset?.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2);
       setFundCode(defaultFundCode);
-      setFundName(existing?.fundName || watch?.name || preset?.name || '');
+      setFundName(resolvedName);
       setMarketType(mt);
+      setDcaCode(defaultFundCode);
+      setDcaName(resolvedName);
+      setDcaMarketType(mt);
+      setDcaFeePct(resolvedFee);
       const initNav = existing?.latestNav || watch?.unitNav || preset?.referenceNav || 0;
       setNav(initNav > 0 ? initNav.toFixed(4) : '');
-      setFeeRatePct(((existing?.defaultFeeRate ?? preset?.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setFeeRatePct(resolvedFee);
       setIsPending(true);
       if (existing) {
         setSellHoldingId(existing.id);
@@ -202,37 +236,93 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       const first = holdings[0];
       const mt: MarketType = first.marketType || 'a_share';
       const meta = MARKET_META[mt] || MARKET_META.a_share;
+      const resolvedFee = ((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2);
       setFundCode(first.fundCode);
       setFundName(first.fundName);
       setMarketType(mt);
+      setDcaCode(first.fundCode);
+      setDcaName(first.fundName);
+      setDcaMarketType(mt);
+      setDcaFeePct(resolvedFee);
+      setDcaAccountId(first.accountId);
       setNav(first.latestNav > 0 ? first.latestNav.toFixed(4) : '');
-      setFeeRatePct(((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setFeeRatePct(resolvedFee);
       setIsPending(true);
       lastBuyCodeRef.current = first.fundCode;
     } else if (FUND_PRESETS.length > 0) {
       const first = FUND_PRESETS[0];
       const meta = MARKET_META[first.marketType] || MARKET_META.a_share;
+      const resolvedFee = ((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2);
       setFundCode(first.code);
       setFundName(first.name);
       setMarketType(first.marketType);
+      setDcaCode('');
+      setDcaName('');
+      setDcaFeePct(resolvedFee);
       setNav(first.referenceNav > 0 ? first.referenceNav.toFixed(4) : '');
-      setFeeRatePct(((first.defaultFeeRate ?? meta.defaultFeeRate) * 100).toFixed(2));
+      setFeeRatePct(resolvedFee);
       setIsPending(true);
       lastBuyCodeRef.current = '';
     }
   }, [open, initialMode, defaultFundCode, defaultAccountId, activeAccountId, accounts, holdings, watchlist, lookupBuyFundByCode]);
 
-  const filteredFunds = useMemo(() => {
+  const quickBuyChips = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return FUND_PRESETS;
-    return FUND_PRESETS.filter(
-      (f) =>
-        f.code.includes(q) ||
-        f.name.toLowerCase().includes(q) ||
-        f.shortName.toLowerCase().includes(q) ||
-        f.company.toLowerCase().includes(q)
+    if (holdings.length > 0 && !q) {
+      return holdings.slice(0, 8).map((h) => ({
+        key: h.id,
+        code: h.fundCode,
+        name: h.fundName,
+        shortLabel: h.fundName.length > 10 ? h.fundName.slice(0, 10) : h.fundName,
+        marketType: h.marketType,
+        nav: h.latestNav,
+        feeRate: h.defaultFeeRate,
+        accountId: h.accountId,
+        isHolding: true,
+      }));
+    }
+    const base = holdings.length > 0
+      ? holdings.map((h) => ({
+          key: h.id,
+          code: h.fundCode,
+          name: h.fundName,
+          shortLabel: h.fundName.length > 10 ? h.fundName.slice(0, 10) : h.fundName,
+          marketType: h.marketType,
+          nav: h.latestNav,
+          feeRate: h.defaultFeeRate,
+          accountId: h.accountId,
+          isHolding: true,
+        }))
+      : FUND_PRESETS.map((f) => ({
+          key: f.code,
+          code: f.code,
+          name: f.name,
+          shortLabel: f.shortName,
+          marketType: f.marketType,
+          nav: f.referenceNav,
+          feeRate: f.defaultFeeRate,
+          accountId: undefined as string | undefined,
+          isHolding: false,
+        }));
+    if (!q) return base;
+    const filtered = base.filter(
+      (f) => f.code.includes(q) || f.name.toLowerCase().includes(q) || f.shortLabel.toLowerCase().includes(q)
     );
-  }, [search]);
+    if (filtered.length > 0) return filtered;
+    return FUND_PRESETS.filter(
+      (f) => f.code.includes(q) || f.name.toLowerCase().includes(q) || f.shortName.toLowerCase().includes(q)
+    ).map((f) => ({
+      key: f.code,
+      code: f.code,
+      name: f.name,
+      shortLabel: f.shortName,
+      marketType: f.marketType,
+      nav: f.referenceNav,
+      feeRate: f.defaultFeeRate,
+      accountId: undefined as string | undefined,
+      isHolding: false,
+    }));
+  }, [search, holdings]);
 
   const parsedNav = parseFloat(nav) || 0;
   const buyPreview = calculateBuyOrder(
@@ -270,13 +360,35 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       orderTime: orderTime.replace('T', ' '),
       targetNavDate: schedule.targetNavDate,
       expectedConfirmDate: schedule.expectedConfirmDate,
-      type: 'dca',
+      type: 'buy',
       status: isPending ? 'pending' : 'confirmed',
+      source: 'manual',
       note: isPending
-        ? `在途待确认（${schedule.afterCutoff ? '15:00后顺延' : '当日15:00前'}，净值日 ${schedule.targetNavDate.slice(5)}，预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`
-        : '定投打卡（已确认持仓·外扣法）',
+        ? `手动加仓待确认（${schedule.afterCutoff ? '15:00后顺延' : '当日15:00前'}，净值日 ${schedule.targetNavDate.slice(5)}，预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`
+        : '手动加仓（已确认持仓·外扣法）',
     });
     onClose();
+  };
+
+  const handleCreateAutoDca = () => {
+    const amt = parseFloat(dcaAmount);
+    if (!dcaCode.trim() || !dcaName.trim() || !Number.isFinite(amt) || amt <= 0) {
+      showToast('请先选择基金并输入有效定投金额', 'error');
+      return;
+    }
+    addPlan({
+      fundCode: dcaCode.trim(),
+      fundName: dcaName.trim(),
+      accountId: dcaAccountId,
+      marketType: dcaMarketType,
+      frequency: dcaFrequency,
+      dayOfWeek: dcaFrequency === 'weekly' || dcaFrequency === 'biweekly' ? dcaDow : undefined,
+      dayOfMonth: dcaFrequency === 'monthly' ? dcaDom : undefined,
+      amount: amt,
+      feeRate: (parseFloat(dcaFeePct) || 0) / 100,
+      startDate: dcaStartDate || formatDateISO(new Date()),
+      active: dcaActive,
+    });
   };
 
   const handleConfirmSell = () => {
@@ -393,11 +505,20 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       footer={
         mode === 'buy' ? (
           <SwipeConfirmSlider
-            label={`右滑确认定投 · ¥${amount.toLocaleString('zh-CN')}`}
-            doneLabel={`已入账 · ¥${amount.toLocaleString('zh-CN')}`}
+            label={`右滑确认加仓 · ¥${amount.toLocaleString('zh-CN')}`}
+            doneLabel={`已加仓 · ¥${amount.toLocaleString('zh-CN')}`}
             disabled={amount <= 0 || !fundCode.trim()}
             onConfirm={handleConfirmBuy}
           />
+        ) : mode === 'auto_dca' ? (
+          <button
+            type="button"
+            onClick={handleCreateAutoDca}
+            disabled={!dcaCode.trim() || !dcaName.trim() || (parseFloat(dcaAmount) || 0) <= 0}
+            className="w-full py-3.5 rounded-full bg-[#111111] text-[#C7E96E] text-sm font-bold disabled:opacity-40 transition-opacity"
+          >
+            创建自动定投计划 · ¥{parseFloat(dcaAmount) || 0}/期
+          </button>
         ) : mode === 'sell' ? (
           <SwipeConfirmSlider
             label={
@@ -444,44 +565,47 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
         ) : undefined
       }
     >
-      {/* Bento Inversion Mode Switcher */}
-      <div className="grid grid-cols-3 gap-2 mb-4">
+      {/* Bento Inversion 2x2 Mode Switcher */}
+      <div className="grid grid-cols-2 gap-2 mb-4">
         {[
-          { id: 'buy' as const, label: '定投 / 加仓', sub: '全市场基金', icon: TrendingUp },
-          { id: 'sell' as const, label: '止盈减仓', sub: '加权结转', icon: TrendingDown },
-          { id: 'ocr' as const, label: '截图识别', sub: 'JSON批量', icon: ScanLine },
+          { id: 'buy' as const, label: '手动加仓', sub: '单笔买入·可选在途', icon: TrendingUp },
+          { id: 'auto_dca' as const, label: '自动定投', sub: '每交易日自动补录转正', icon: CalendarClock },
+          { id: 'sell' as const, label: '止盈减仓', sub: '移动加权平均结转', icon: TrendingDown },
+          { id: 'ocr' as const, label: '截图识别', sub: '离线批量导入持仓', icon: ScanLine },
         ].map(({ id, label, sub, icon: Icon }) => {
           const active = mode === id;
           return (
             <motion.button
               key={id}
               type="button"
-              whileTap={{ scale: 0.95 }}
+              whileTap={{ scale: 0.96 }}
               transition={SPRING_TACTILE}
               onClick={() => setMode(id)}
-              className={`rounded-[20px] p-3 text-left transition-colors duration-200 border ${
+              className={`rounded-[20px] px-3 py-2.5 text-left transition-colors duration-200 border flex items-center gap-2.5 ${
                 active
                   ? 'bg-[#111111] text-white border-[#111111]'
                   : 'bg-[#F4F4F2] text-[#111111] border-transparent'
               }`}
             >
               <div
-                className={`w-7 h-7 rounded-full flex items-center justify-center mb-2 ${
+                className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
                   active ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-white text-[#111111]'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 stroke-[2.4]" />
               </div>
-              <div className="text-xs font-bold leading-tight">{label}</div>
-              <div className={`text-[10px] mt-0.5 ${active ? 'text-white/60' : 'text-[#8A8A86]'}`}>
-                {sub}
+              <div className="min-w-0">
+                <div className="text-xs font-bold leading-tight">{label}</div>
+                <div className={`text-[9.5px] mt-0.5 truncate ${active ? 'text-white/60' : 'text-[#8A8A86]'}`}>
+                  {sub}
+                </div>
               </div>
             </motion.button>
           );
         })}
       </div>
 
-      {/* MODE 1: BUY / DCA */}
+      {/* MODE 1: MANUAL BUY */}
       {mode === 'buy' && (
         <div className="space-y-3.5 pb-1">
           <div>
@@ -491,36 +615,38 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索美股 / A股 / 港股 / 黄金 / 债券基金"
+                placeholder={holdings.length > 0 ? '筛选我的持仓或搜索代码' : '搜索美股 / A股 / 港股 / 黄金 / 债券基金'}
                 className="w-full pl-9 pr-3 py-2 rounded-full bg-[#ECECE9] text-xs text-[#111111] placeholder:text-[#8A8A86] focus:outline-none"
               />
             </div>
             <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
-              {filteredFunds.map((f) => {
+              {quickBuyChips.map((f) => {
                 const selected = fundCode === f.code;
-                const mt = MARKET_META[f.marketType];
+                const mt = MARKET_META[f.marketType] || MARKET_META.a_share;
                 return (
                   <button
-                    key={f.code}
+                    key={f.key}
                     type="button"
                     onClick={() => {
                       setFundCode(f.code);
                       setFundName(f.name);
                       setMarketType(f.marketType);
-                      setNav(f.referenceNav.toFixed(4));
-                      setFeeRatePct((f.defaultFeeRate * 100).toFixed(2));
+                      if (f.accountId) setAccountId(f.accountId);
+                      setNav(f.nav > 0 ? f.nav.toFixed(4) : '');
+                      setFeeRatePct((f.feeRate * 100).toFixed(2));
                       setIsPending(mt.confirmLagDays > 0);
+                      lastBuyCodeRef.current = f.code;
                     }}
                     className={`shrink-0 px-3 py-1.5 rounded-full text-left transition-colors ${
                       selected ? 'bg-[#111111] text-white' : 'bg-[#F4F4F2] text-[#111111]'
                     }`}
                   >
                     <div className="text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap">
-                      {f.shortName}
+                      {f.shortLabel}
                       {selected && <Check className="w-3 h-3 text-[#C7E96E]" />}
                     </div>
                     <div className={`text-[9.5px] tabular ${selected ? 'text-white/60' : 'text-[#8A8A86]'}`}>
-                      {mt.shortLabel} · {f.code}
+                      {f.isHolding ? '持仓' : mt.shortLabel} · {f.code}
                     </div>
                   </button>
                 );
@@ -726,6 +852,270 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* MODE 1.5: AUTO DCA */}
+      {mode === 'auto_dca' && (
+        <div className="space-y-3 pb-2">
+          <div className="rounded-[16px] bg-[#EAF6C9] px-3 py-2 text-[10.5px] font-medium text-[#1D3B0A] leading-snug">
+            按交易日自动生成待确认订单，净值公布后自动转正，无需手动打卡。
+          </div>
+
+          <FundPicker
+            selectedCode={dcaCode}
+            title="选择自动定投基金"
+            onSelect={(info) => {
+              setDcaCode(info.fundCode);
+              setDcaName(info.fundName);
+              setDcaMarketType(info.marketType);
+              if (info.accountId) setDcaAccountId(info.accountId);
+              if (info.defaultFeeRate !== undefined) {
+                setDcaFeePct((info.defaultFeeRate * 100).toFixed(2));
+              }
+            }}
+          />
+
+          {dcaName && (
+            <div className="rounded-[14px] bg-[#111111] text-white px-3 py-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold truncate">{dcaName}</div>
+                <div className="text-[9.5px] text-white/60 tabular">
+                  {dcaCode} · {(MARKET_META[dcaMarketType] || MARKET_META.a_share).shortLabel}
+                </div>
+              </div>
+              <Check className="w-4 h-4 text-[#C7E96E] shrink-0" />
+            </div>
+          )}
+
+          {/* Frequency pills */}
+          <div className="space-y-1.5">
+            <div className="text-[10.5px] font-bold text-[#8A8A86]">定投频率（自动跳过周末与节假日）</div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {(
+                [
+                  { id: 'daily', label: '每交易日' },
+                  { id: 'weekly', label: '每周' },
+                  { id: 'biweekly', label: '每两周' },
+                  { id: 'monthly', label: '每月' },
+                ] as Array<{ id: PlanFrequency; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDcaFrequency(opt.id)}
+                  className={`py-2 rounded-full text-[11px] font-bold transition-colors ${
+                    dcaFrequency === opt.id
+                      ? 'bg-[#111111] text-[#C7E96E]'
+                      : 'bg-[#F4F4F2] text-[#8A8A86]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {(dcaFrequency === 'weekly' || dcaFrequency === 'biweekly') && (
+              <div className="flex gap-1 overflow-x-auto no-scrollbar pt-1">
+                {[
+                  { v: 1, l: '周一' },
+                  { v: 2, l: '周二' },
+                  { v: 3, l: '周三' },
+                  { v: 4, l: '周四' },
+                  { v: 5, l: '周五' },
+                ].map((d) => (
+                  <button
+                    key={d.v}
+                    type="button"
+                    onClick={() => setDcaDow(d.v)}
+                    className={`px-3 py-1 rounded-full text-[10.5px] font-semibold shrink-0 ${
+                      dcaDow === d.v ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#ECECE9] text-[#555550]'
+                    }`}
+                  >
+                    {d.l}
+                  </button>
+                ))}
+              </div>
+            )}
+            {dcaFrequency === 'monthly' && (
+              <div className="flex items-center gap-2 pt-1">
+                <span className="text-[11px] text-[#8A8A86]">每月</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={28}
+                  value={dcaDom}
+                  onChange={(e) => setDcaDom(Math.min(28, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                  className="w-16 rounded-full bg-[#F4F4F2] px-3 py-1 text-xs font-bold text-center tabular focus:outline-none"
+                />
+                <span className="text-[11px] text-[#8A8A86]">日（遇休市顺延）</span>
+              </div>
+            )}
+          </div>
+
+          {/* Amount + Account + Fee */}
+          <div className="grid grid-cols-2 gap-2">
+            <label className="rounded-[16px] bg-[#F4F4F2] px-3 py-2 block">
+              <span className="text-[9.5px] text-[#8A8A86] block">单期金额（元）</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={dcaAmount}
+                onChange={(e) => setDcaAmount(e.target.value)}
+                placeholder="如 10 / 50 / 100"
+                className="w-full bg-transparent text-sm font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+              />
+            </label>
+            <label className="rounded-[16px] bg-[#F4F4F2] px-3 py-2 block">
+              <span className="text-[9.5px] text-[#8A8A86] block">生效日期</span>
+              <input
+                type="date"
+                value={dcaStartDate}
+                onChange={(e) => setDcaStartDate(e.target.value)}
+                className="w-full bg-transparent text-xs font-bold text-[#111111] tabular mt-0.5 focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex gap-1.5 flex-wrap">
+            {['10', '50', '100', '200', '500'].map((v) => (
+              <button
+                key={v}
+                type="button"
+                onClick={() => setDcaAmount(v)}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold tabular ${
+                  dcaAmount === v ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-[#F4F4F2] text-[#111111]'
+                }`}
+              >
+                ¥{v}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            <span className="text-[11px] text-[#8A8A86] shrink-0 mr-1">扣款账户</span>
+            {accounts.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => setDcaAccountId(a.id)}
+                className={`shrink-0 px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+                  dcaAccountId === a.id ? 'bg-[#111111] text-white' : 'bg-[#ECECE9] text-[#8A8A86]'
+                }`}
+              >
+                {a.name}
+              </button>
+            ))}
+          </div>
+
+          <div className="rounded-[16px] bg-[#F4F4F2] px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-[#8A8A86]">申购费率</span>
+              <div className="inline-flex items-center gap-1">
+                <input
+                  type="number"
+                  step="0.01"
+                  value={dcaFeePct}
+                  onChange={(e) => setDcaFeePct(e.target.value)}
+                  className="w-12 rounded-md bg-white px-1.5 py-0.5 text-right text-[11px] font-bold text-[#111111] tabular focus:outline-none"
+                />
+                <span className="text-[10px] text-[#8A8A86]">%</span>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {['0', '0.12', '0.15'].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setDcaFeePct(v)}
+                  className={`py-1 rounded-full text-[10px] font-bold ${
+                    Number(dcaFeePct) === Number(v)
+                      ? 'bg-[#111111] text-[#C7E96E]'
+                      : 'bg-white text-[#555550]'
+                  }`}
+                >
+                  {v}%
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between rounded-[16px] bg-[#F4F4F2] px-3 py-2">
+            <span className="text-[11px] font-semibold text-[#111111]">扣款状态</span>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={() => setDcaActive(true)}
+                className={`px-3 py-1 rounded-full text-[10.5px] font-bold ${
+                  dcaActive ? 'bg-[#C7E96E] text-[#1D3B0A]' : 'bg-white text-[#8A8A86]'
+                }`}
+              >
+                运行中
+              </button>
+              <button
+                type="button"
+                onClick={() => setDcaActive(false)}
+                className={`px-3 py-1 rounded-full text-[10.5px] font-bold ${
+                  !dcaActive ? 'bg-[#111111] text-white' : 'bg-white text-[#8A8A86]'
+                }`}
+              >
+                已暂停
+              </button>
+            </div>
+          </div>
+
+          {plans.length > 0 && (
+            <div className="pt-2 space-y-1.5">
+              <div className="text-[10.5px] font-bold text-[#8A8A86]">
+                已有自动定投计划（{plans.length}）
+              </div>
+              {plans.map((p) => {
+                const freqText =
+                  p.frequency === 'daily'
+                    ? '每交易日'
+                    : p.frequency === 'weekly'
+                      ? '每周'
+                      : p.frequency === 'biweekly'
+                        ? '每两周'
+                        : `每月${p.dayOfMonth ?? 1}日`;
+                const nextDate = getNextAutoDcaDate(p, formatDateISO(new Date()));
+                const count = p.totalExecutedCount ?? p.totalCheckIns ?? 0;
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-[16px] bg-[#F4F4F2] px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-[#111111] truncate">
+                        {p.fundName}
+                      </div>
+                      <div className="text-[9.5px] text-[#8A8A86] tabular mt-0.5">
+                        {freqText} ¥{p.amount} · {p.active ? '运行中' : '已暂停'}
+                        {nextDate ? ` · 下次 ${nextDate.slice(5)}` : ''} · 累计 {count} 期
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => togglePlanActive(p.id)}
+                        className="w-7 h-7 rounded-full bg-white flex items-center justify-center text-[#111111]"
+                        aria-label={p.active ? '暂停计划' : '恢复计划'}
+                      >
+                        {p.active ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deletePlan(p.id)}
+                        className="w-7 h-7 rounded-full bg-white flex items-center justify-center text-[#9E2A2B]"
+                        aria-label="删除计划"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

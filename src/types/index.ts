@@ -154,6 +154,8 @@ export interface Transaction {
   shares: number;
   realizedProfit?: number;
   note?: string;
+  source?: 'manual' | 'auto_dca' | 'ocr' | 'init';
+  idempotencyKey?: string;
 }
 
 export interface AutoInvestPlan {
@@ -169,6 +171,9 @@ export interface AutoInvestPlan {
   amount: number;
   feeRate: number;
   active: boolean;
+  startDate?: string;
+  lastExecutedDate?: string | null;
+  totalExecutedCount?: number;
   lastCheckInDate: string | null;
   totalCheckIns: number;
 }
