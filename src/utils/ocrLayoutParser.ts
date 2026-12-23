@@ -201,9 +201,10 @@ export function cleanOcrFundName(raw: string): string {
     .replace(/\s+/g, '')
     .trim();
 
-  // Fix (QDIDC / QDIDC -> (QDII)C, (QDIDA / QDIDA -> (QDII)A, (DII)A -> (QDII)A, (DII)C -> (QDII)C
+  // Fix (QDIDC / QDIDC / (QDI)C / QDI)C -> (QDII)C, (QDIDA / (QDI)A / QDI)A -> (QDII)A, (DII)A -> (QDII)A
   s = s.replace(/\(?\s*QDID\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(?\s*QDII[I1l|]*\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
+  s = s.replace(/\(?\s*QDI\s*\)?\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(\s*Q?DII\s*\)\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(\s*DII\s*\)\s*([ACEHIY])/gi, '(QDII)$1');
   s = s.replace(/\(QDII\)\s*-\s*LOF/gi, '(QDII-LOF)');

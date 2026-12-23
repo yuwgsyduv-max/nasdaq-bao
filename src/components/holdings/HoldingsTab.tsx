@@ -221,7 +221,7 @@ export const HoldingsTab: React.FC<HoldingsTabProps> = ({ onOpenQuickAction }) =
                   <React.Fragment key={idx.id}>
                     {i > 0 && <span className="text-[#D4D4CE]">·</span>}
                     <span className="text-[#8A8A86] whitespace-nowrap">
-                      {idx.id === 'csi300' ? '沪300' : idx.id === 'au9999' ? '沪金' : idx.name.slice(0, 2)}{' '}
+                      {idx.id === 'ndx' ? '纳指' : idx.id === 'csi300' ? '沪300' : idx.id === 'au9999' ? '沪金' : idx.name.slice(0, 2)}{' '}
                       <strong style={getTrendStyle(idx.changePct)}>
                         {formatPercent(idx.changePct)}
                       </strong>

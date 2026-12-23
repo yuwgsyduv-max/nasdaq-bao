@@ -18,9 +18,12 @@ import {
   Trash2,
   CheckCircle2,
   Plus,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { BottomDrawer } from '../common/Modal';
 import { useFundStore } from '../../store/useFundStore';
+import { fetchFundNavHistory, type FundNavHistoryPoint } from '../../services/marketApi';
 import { computeHoldingMetrics, formatDateISO } from '../../utils/finance';
 import {
   formatCurrency,
@@ -63,6 +66,10 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   const [editLatestNav, setEditLatestNav] = useState('');
   const [editYesterdayNav, setEditYesterdayNav] = useState('');
   const [editMarketType, setEditMarketType] = useState<MarketType>('a_share');
+  const [navHistory, setNavHistory] = useState<FundNavHistoryPoint[]>([]);
+  const [navHistoryLoading, setNavHistoryLoading] = useState(false);
+  const [navHistoryError, setNavHistoryError] = useState<string | null>(null);
+  const [navReloadTick, setNavReloadTick] = useState(0);
 
   const isOpen = Boolean(holding || watchlistFund);
 
@@ -104,6 +111,34 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
     setEditMarketType(holding.marketType);
   }, [holding, watchlistFund]);
 
+  const activeFundCode = subjectFund?.fundCode || '';
+  React.useEffect(() => {
+    if (!isOpen || !/^\d{6}$/.test(activeFundCode)) {
+      setNavHistory([]);
+      setNavHistoryError(null);
+      setNavHistoryLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setNavHistoryLoading(true);
+    setNavHistoryError(null);
+    fetchFundNavHistory(activeFundCode, 90)
+      .then((pts) => {
+        if (cancelled) return;
+        setNavHistory(pts);
+        setNavHistoryLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setNavHistory([]);
+        setNavHistoryError(err instanceof Error ? err.message : '官方历史净值拉取失败');
+        setNavHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeFundCode, navReloadTick]);
+
   const metrics = useMemo(
     () => (holding ? computeHoldingMetrics(holding, market, transactions) : null),
     [holding, market, transactions]
@@ -116,36 +151,22 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       .sort((a, b) => (a.date < b.date ? 1 : -1));
   }, [holding, transactions]);
 
-  // Deterministic pseudo-NAV curve adapted to ANY marketType & benchmark volatility
+  // Real Eastmoney lsjz unit NAV (DWJZ) curve with buy-point dots
   const chartData = useMemo(() => {
-    if (!subjectFund || dailyHistory.length === 0) return [];
-    const slice = dailyHistory.slice(-45);
+    if (!subjectFund || navHistory.length === 0) return [];
     const txByDate = new Set(
-      fundTxs.filter((t) => t.type === 'dca' || t.type === 'buy').map((t) => t.date)
+      fundTxs.filter((t) => t.type === 'dca' || t.type === 'buy' || t.type === 'init').map((t) => t.date)
     );
-    const baseNdx = slice[slice.length - 1]?.ndxPrice || 1;
-    const volatilityScale =
-      subjectFund.marketType === 'bond'
-        ? 0.08
-        : subjectFund.marketType === 'gold'
-          ? 0.45
-          : subjectFund.marketType === 'a_share'
-            ? 0.72
-            : subjectFund.marketType === 'hk'
-              ? 1.05
-              : subjectFund.trackingBeta;
+    return navHistory.map((pt) => ({
+      date: pt.date.slice(5),
+      fullDate: pt.date,
+      nav: pt.nav,
+      isBuy: txByDate.has(pt.date),
+    }));
+  }, [subjectFund, navHistory, fundTxs]);
 
-    return slice.map((rec) => {
-      const ratio = rec.ndxPrice / baseNdx;
-      const proxyNav = subjectFund.latestNav * Math.pow(ratio, volatilityScale);
-      return {
-        date: rec.date.slice(5),
-        fullDate: rec.date,
-        nav: Number(proxyNav.toFixed(4)),
-        isBuy: txByDate.has(rec.date),
-      };
-    });
-  }, [subjectFund, dailyHistory, fundTxs]);
+  const _unusedDailyHistoryRef = dailyHistory.length;
+  void _unusedDailyHistoryRef;
 
   if (!isOpen || !subjectFund) return null;
 
@@ -331,58 +352,81 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
       {panel === 'overview' && (
         <div className="space-y-3">
           <div className="h-[195px] w-full rounded-[24px] bg-[#F4F4F2] p-3">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData} margin={{ top: 8, right: 6, bottom: 0, left: -18 }}>
-                <XAxis
-                  dataKey="date"
-                  tick={{ fontSize: 10, fill: '#8A8A86' }}
-                  axisLine={false}
-                  tickLine={false}
-                  minTickGap={22}
-                />
-                <YAxis
-                  domain={['auto', 'auto']}
-                  tick={{ fontSize: 10, fill: '#8A8A86' }}
-                  axisLine={false}
-                  tickLine={false}
-                  width={46}
-                  tickFormatter={(v: number) => v.toFixed(2)}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#FFFFFF',
-                    borderColor: '#EAEAE6',
-                    borderRadius: '16px',
-                    fontSize: '12px',
-                    boxShadow: '0 8px 24px rgba(0,0,0,0.08)',
-                  }}
-                  formatter={(val: number) => [val.toFixed(4), '单位净值']}
-                />
-                {holding && holding.avgCost > 0 && (
-                  <ReferenceLine
-                    y={holding.avgCost}
-                    stroke="#111111"
-                    strokeDasharray="4 4"
-                    strokeWidth={1.5}
+            {navHistoryLoading ? (
+              <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-[#8A8A86]">
+                <Loader2 className="w-5 h-5 animate-spin text-[#111111]" />
+                <span>正在拉取近 90 日官方单位净值 (DWJZ)...</span>
+              </div>
+            ) : navHistoryError ? (
+              <div className="h-full flex flex-col items-center justify-center gap-2 text-center px-4">
+                <div className="text-[11px] text-[#B32626]">{navHistoryError}</div>
+                <button
+                  type="button"
+                  onClick={() => setNavReloadTick((n) => n + 1)}
+                  className="px-3 py-1 rounded-full bg-[#111111] text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  重试
+                </button>
+              </div>
+            ) : chartData.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-[11px] text-[#8A8A86]">
+                暂无可用历史净值曲线
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={chartData} margin={{ top: 8, right: 6, bottom: 0, left: -18 }}>
+                  <XAxis
+                    dataKey="date"
+                    tick={{ fontSize: 10, fill: '#8A8A86' }}
+                    axisLine={false}
+                    tickLine={false}
+                    minTickGap={22}
                   />
-                )}
-                <Line type="monotone" dataKey="nav" stroke="#111111" strokeWidth={2.2} dot={false} />
-                {holding &&
-                  chartData
-                    .filter((d) => d.isBuy)
-                    .map((d) => (
-                      <ReferenceDot
-                        key={d.fullDate}
-                        x={d.date}
-                        y={d.nav}
-                        r={4}
-                        fill="#C7E96E"
-                        stroke="#111111"
-                        strokeWidth={1.5}
-                      />
-                    ))}
-              </LineChart>
-            </ResponsiveContainer>
+                  <YAxis
+                    domain={['auto', 'auto']}
+                    tick={{ fontSize: 10, fill: '#8A8A86' }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={46}
+                    tickFormatter={(v: number) => v.toFixed(2)}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#FFFFFF',
+                      borderColor: '#EAEAE6',
+                      borderRadius: '16px',
+                      fontSize: '12px',
+                      boxShadow: '0 8px 24px rgba(0,0,0,0.08)',
+                    }}
+                    formatter={(val: number) => [val.toFixed(4), '单位净值(DWJZ)']}
+                  />
+                  {holding && holding.avgCost > 0 && (
+                    <ReferenceLine
+                      y={holding.avgCost}
+                      stroke="#111111"
+                      strokeDasharray="4 4"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                  <Line type="monotone" dataKey="nav" stroke="#111111" strokeWidth={2.2} dot={false} />
+                  {holding &&
+                    chartData
+                      .filter((d) => d.isBuy)
+                      .map((d) => (
+                        <ReferenceDot
+                          key={d.fullDate}
+                          x={d.date}
+                          y={d.nav}
+                          r={4}
+                          fill="#C7E96E"
+                          stroke="#111111"
+                          strokeWidth={1.5}
+                        />
+                      ))}
+                </LineChart>
+              </ResponsiveContainer>
+            )}
           </div>
           <div className="flex items-center justify-between text-[11px] text-[#8A8A86] px-1">
             <span className="flex items-center gap-3">
@@ -399,7 +443,11 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
                 <span>暂未持有该基金，建仓后自动叠加成本线与买点</span>
               )}
             </span>
-            <span className="tabular">{subjectFund.navDate || formatDateISO(new Date())}</span>
+            <span className="tabular">
+              {chartData.length > 0
+                ? `东财lsjz · ${chartData.length}日`
+                : subjectFund.navDate || formatDateISO(new Date())}
+            </span>
           </div>
 
           {holding && (

@@ -323,10 +323,20 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
                 label={`右滑批量入库 ${selectedOcrCount} 只基金`}
                 doneLabel={`已入库 ${selectedOcrCount} 只`}
                 disabled={selectedOcrCount === 0}
-                onConfirm={() => {
-                  importOcrItems(ocrItems, { overwriteExisting });
-                  handleResetOcr();
-                  onClose();
+                onConfirm={async () => {
+                  setOcrStep('scanning');
+                  setOcrSourceLabel(`正在按官方净值(DWJZ)反推 ${selectedOcrCount} 只基金份额并入库...`);
+                  try {
+                    await importOcrItems(ocrItems, {
+                      overwriteExisting,
+                      onProgress: (msg) => setOcrSourceLabel(msg),
+                    });
+                    handleResetOcr();
+                    onClose();
+                  } catch (err) {
+                    setOcrStep('review');
+                    showToast(err instanceof Error ? err.message : '导入失败，请重试', 'error');
+                  }
                 }}
               />
             </div>

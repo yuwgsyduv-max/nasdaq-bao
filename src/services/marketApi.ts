@@ -836,32 +836,46 @@ async function fetchEastmoneyStockSnapshot(
   }
 }
 
-export interface EastmoneyKlineJsonpResult {
-  name: string;
+const TENCENT_KLINE_MAP: Partial<Record<CoreIndexId, { symbol: string; isUs: boolean }>> = {
+  ndx: { symbol: 'us.NDX', isUs: true },
+  spx: { symbol: 'us.INX', isUs: true },
+  sse: { symbol: 'sh000001', isUs: false },
+  csi300: { symbol: 'sh000300', isUs: false },
+  chinext: { symbol: 'sz399006', isUs: false },
+  star50: { symbol: 'sh000688', isUs: false },
+  hsi: { symbol: 'hkHSI', isUs: false },
+  hstech: { symbol: 'hkHSTECH', isUs: false },
+};
+
+export interface TencentKlineResult {
+  symbol: string;
   points: IndexKlinePoint[];
   url: string;
   elapsedMs: number;
-  attempts: number;
   rawPreview: string;
 }
 
-export function parseEastmoneyKlinePayload(
-  payload: unknown,
-  secid: string
-): { name: string; points: IndexKlinePoint[] } {
-  const data = (payload as { data?: { name?: string; klines?: string[] } | null } | null)?.data;
-  const rows = data?.klines || [];
-  const points: IndexKlinePoint[] = [];
+export function parseTencentKlinePayload(
+  rawText: string,
+  symbol: string
+): IndexKlinePoint[] {
+  const json = JSON.parse(rawText) as {
+    code?: number;
+    data?: Record<string, { qfqday?: unknown[][]; day?: unknown[][] }>;
+  };
+  const bucket = json?.data?.[symbol];
+  const rows = (Array.isArray(bucket?.qfqday) && bucket.qfqday.length > 0
+    ? bucket.qfqday
+    : bucket?.day) || [];
 
-  for (const line of rows) {
-    // f51=date, f52=open, f53=close, f54=high, f55=low, ...
-    const cols = String(line).split(',');
-    if (cols.length < 5) continue;
-    const date = cols[0].trim();
-    const open = parseFloat(cols[1]);
-    const close = parseFloat(cols[2]);
-    const high = parseFloat(cols[3]);
-    const low = parseFloat(cols[4]);
+  const points: IndexKlinePoint[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 5) continue;
+    const date = String(row[0] ?? '').trim();
+    const open = parseFloat(String(row[1] ?? ''));
+    const close = parseFloat(String(row[2] ?? ''));
+    const high = parseFloat(String(row[3] ?? ''));
+    const low = parseFloat(String(row[4] ?? ''));
     if (!date || !Number.isFinite(close) || close <= 0) continue;
     points.push({
       date,
@@ -873,116 +887,78 @@ export function parseEastmoneyKlinePayload(
   }
 
   if (points.length === 0) {
-    throw new Error(`未获取到 ${secid} 有效历史 K 线数据`);
+    throw new Error(`腾讯财经未返回 ${symbol} 有效日 K 线数据`);
   }
 
-  return { name: String(data?.name || ''), points };
-}
-
-function loadEastmoneyKlineJsonpOnce(
-  secid: string,
-  limit: number,
-  timeoutMs = 10_000
-): Promise<{ payload: unknown; url: string; elapsedMs: number }> {
-  return new Promise((resolve, reject) => {
-    const start = Date.now();
-    const ts = start;
-    const rand = Math.random().toString(36).slice(2, 8);
-    const cbName = `__em_kline_cb_${ts}_${rand}`;
-    const url =
-      `https://push2his.eastmoney.com/api/qt/stock/kline/get` +
-      `?secid=${encodeURIComponent(secid)}` +
-      `&ut=${EM_UT_TOKEN}` +
-      `&fields1=f1,f2,f3,f4,f5,f6` +
-      `&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61` +
-      `&klt=101&fqt=1&end=20500101&lmt=${limit}` +
-      `&cb=${encodeURIComponent(cbName)}` +
-      `&_=${ts}`;
-
-    const win = window as unknown as Record<string, unknown>;
-    const script = document.createElement('script');
-    let settled = false;
-
-    const cleanup = () => {
-      window.clearTimeout(timer);
-      if (script.parentNode) {
-        script.parentNode.removeChild(script);
-      }
-      try {
-        delete win[cbName];
-      } catch {
-        win[cbName] = undefined;
-      }
-    };
-
-    const timer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error(`JSONP 请求超时 (${Math.round(timeoutMs / 1000)}s)`));
-    }, timeoutMs);
-
-    win[cbName] = (data: unknown) => {
-      if (settled) return;
-      settled = true;
-      const elapsedMs = Date.now() - start;
-      cleanup();
-      resolve({ payload: data, url, elapsedMs });
-    };
-
-    script.src = url;
-    script.async = true;
-    script.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error('JSONP 脚本加载失败（网络异常或被拦截）'));
-    };
-
-    document.head.appendChild(script);
-  });
+  return points;
 }
 
 /**
- * Unified WebView JSONP K-line loader (uses Chromium network stack, NOT com.android.okhttp!).
- * - 10s timeout + guaranteed <script> & global callback cleanup
- * - Auto-retries 1 time with a brand-new callback name on error/timeout
- * - Strictly NO fallback to CapacitorHttp / native OkHttp!
+ * Fetch daily OHLC K-lines from Tencent Finance UTF-8 JSON endpoint:
+ * - US indices (`us.NDX`, `us.INX`) use `/appstock/app/usfqkline/get`
+ * - A-share / HK indices (`sh000001`, `sh000300`, `sz399006`, `sh000688`, `hkHSI`, `hkHSTECH`) use `/appstock/app/fqkline/get`
  */
-export async function fetchEastmoneyKlineByJsonp(
-  secid: string,
+export async function fetchTencentDailyKline(
+  indexId: CoreIndexId,
   limit = 500
-): Promise<EastmoneyKlineJsonpResult> {
-  let lastErr: unknown;
-  let totalElapsed = 0;
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const { payload, url, elapsedMs } = await loadEastmoneyKlineJsonpOnce(secid, limit, 10_000);
-      totalElapsed += elapsedMs;
-      const { name, points } = parseEastmoneyKlinePayload(payload, secid);
-      return {
-        name,
-        points,
-        url,
-        elapsedMs: totalElapsed,
-        attempts: attempt,
-        rawPreview: JSON.stringify(payload).slice(0, 200),
-      };
-    } catch (err) {
-      lastErr = err;
-    }
+): Promise<TencentKlineResult> {
+  const mapping = TENCENT_KLINE_MAP[indexId];
+  if (!mapping) {
+    throw new Error(`暂不支持该标的的腾讯历史日 K 线（外汇/贵金属暂缺日K源）`);
   }
 
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  const endpointPath = mapping.isUs
+    ? `/appstock/app/usfqkline/get?param=${encodeURIComponent(`${mapping.symbol},day,,,${limit},qfq`)}&_=${Date.now()}`
+    : `/appstock/app/fqkline/get?param=${encodeURIComponent(`${mapping.symbol},day,,,${limit},qfq`)}&_=${Date.now()}`;
+
+  const ep = getEndpointUrl('qq-kline', endpointPath);
+  const start = Date.now();
+  const { res } = await httpGetTextWithRetry(
+    ep.url,
+    { headers: ep.headers, timeoutMs: 8500 },
+    1,
+    300
+  );
+  const elapsedMs = Date.now() - start;
+
+  if (!res.ok) {
+    throw new Error(`腾讯 K 线接口返回 HTTP ${res.status} (${mapping.symbol})`);
+  }
+
+  const points = parseTencentKlinePayload(res.text, mapping.symbol);
+  return {
+    symbol: mapping.symbol,
+    points,
+    url: ep.url,
+    elapsedMs,
+    rawPreview: res.text.slice(0, 220),
+  };
 }
 
-async function fetchEastmoneyKlineHigh(
+async function fetchTencentKlineHigh(
   def: EastmoneyTargetDef,
   ts: number
 ): Promise<{ id: CoreIndexId; info: HistoricalHighInfo | null; log: MarketDebugLog }> {
+  const mapping = TENCENT_KLINE_MAP[def.id];
+  if (!mapping) {
+    return {
+      id: def.id,
+      info: null,
+      log: {
+        id: `qq-kline-${def.id}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `腾讯K线 ${def.name}`,
+        url: '',
+        status: 'SKIP',
+        rawPreview: '外汇/贵金属无腾讯日K接口',
+        parsedSummary: '跳过（无腾讯日K源）',
+        ok: false,
+      },
+    };
+  }
+
   try {
-    const res = await fetchEastmoneyKlineByJsonp(def.secid, 500);
+    const res = await fetchTencentDailyKline(def.id, 500);
     let bestHigh = 0;
     let bestDate = '';
     for (const p of res.points) {
@@ -995,17 +971,17 @@ async function fetchEastmoneyKlineHigh(
     return {
       id: def.id,
       info: ok
-        ? { high: bestHigh, highDate: bestDate, highSource: `东财JSONP K线(${def.secid}·500日)` }
+        ? { high: bestHigh, highDate: bestDate, highSource: `腾讯日K(${res.symbol}·${res.points.length}日)` }
         : null,
       log: {
-        id: `em-kline-${def.id}-${ts}`,
+        id: `qq-kline-${def.id}-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财K线 [JSONP] ${def.name} (${def.secid})`,
+        source: `腾讯K线 ${def.name} (${res.symbol})`,
         url: res.url,
-        status: `JSONP ${res.elapsedMs}ms`,
+        status: `${res.elapsedMs}ms`,
         rawPreview: res.rawPreview,
         parsedSummary: ok
-          ? `方式=JSONP | 耗时=${res.elapsedMs}ms (尝试${res.attempts}次) | ${res.points.length}根 | 最高=${bestHigh} (${bestDate})`
+          ? `方式=腾讯JSON(${transportTag()}) | 耗时=${res.elapsedMs}ms | ${res.points.length}根 | 最高=${bestHigh} (${bestDate})`
           : '未解析到有效K线高点',
         ok,
       },
@@ -1016,13 +992,15 @@ async function fetchEastmoneyKlineHigh(
       id: def.id,
       info: null,
       log: {
-        id: `em-kline-${def.id}-${ts}`,
+        id: `qq-kline-${def.id}-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财K线 [JSONP] ${def.name} (${def.secid})`,
-        url: `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(def.secid)}&lmt=500`,
-        status: 'JSONP_ERR',
+        source: `腾讯K线 ${def.name} (${mapping.symbol})`,
+        url: mapping.isUs
+          ? `https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${mapping.symbol},day,,,500,qfq`
+          : `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${mapping.symbol},day,,,500,qfq`,
+        status: 'ERR',
         rawPreview: reason,
-        parsedSummary: `方式=JSONP | 失败：${reason}`,
+        parsedSummary: `失败：${reason}`,
         ok: false,
       },
     };
@@ -1169,11 +1147,9 @@ export async function fetchLatestMarketSnapshot(
     );
   }
 
-  // --- 3. Dynamic 500-day K-line high via Eastmoney push2his (low concurrency 2) ---
-  const klineDefs = succeededDefs.filter((d) =>
-    ['ndx', 'spx', 'sse', 'csi300', 'chinext', 'star50', 'hsi', 'hstech', 'au9999', 'xau'].includes(d.id)
-  );
-  const klineResults = await runBatched(klineDefs, 2, 120, (def) => fetchEastmoneyKlineHigh(def, ts));
+  // --- 3. Dynamic 500-day K-line high via Tencent Finance UTF-8 JSON (low concurrency 2) ---
+  const klineDefs = succeededDefs.filter((d) => Boolean(TENCENT_KLINE_MAP[d.id]));
+  const klineResults = await runBatched(klineDefs, 2, 120, (def) => fetchTencentKlineHigh(def, ts));
 
   for (const kr of klineResults) {
     debugLogs.push(kr.log);
@@ -1453,9 +1429,10 @@ const RANGE_DAYS: Record<KlineRange, number> = {
 };
 
 /**
- * Unified Eastmoney historical daily OHLC K-line series via WebView JSONP (`push2his.eastmoney.com`).
- * Uses the exact same `secid` from `EM_TARGET_DEFS` (e.g. `100.NDX100` for Nasdaq-100).
- * Strictly bypasses `com.android.okhttp` / `CapacitorHttp`!
+ * Unified historical daily OHLC K-line series via Tencent Finance UTF-8 JSON.
+ * - US indices (`us.NDX`, `us.INX`) -> `/appstock/app/usfqkline/get`
+ * - A-share / HK indices -> `/appstock/app/fqkline/get`
+ * FX / Gold without Tencent daily K-line show a clean explicit notice.
  */
 export async function fetchIndexKlineSeries(
   indexId: CoreIndexId,
@@ -1464,19 +1441,22 @@ export async function fetchIndexKlineSeries(
   const limit = RANGE_DAYS[range];
   const def = EM_TARGET_DEFS.find((d) => d.id === indexId);
   if (!def) {
-    throw new Error(`未配置标的 ${indexId} 的东方财富 secid`);
+    throw new Error(`未配置标的 ${indexId}`);
+  }
+  if (!TENCENT_KLINE_MAP[indexId]) {
+    throw new Error(`「${def.name}」暂无腾讯日 K 线历史源，实时快照与今开/高/低正常展示`);
   }
 
-  const res = await fetchEastmoneyKlineByJsonp(def.secid, limit);
+  const res = await fetchTencentDailyKline(indexId, limit);
 
   logDebug({
-    id: `em-detail-kline-${def.id}-${Date.now()}`,
+    id: `qq-detail-kline-${def.id}-${Date.now()}`,
     timestamp: formatShortTime(),
-    source: `东财详情K线 [JSONP] ${def.name} (${def.secid})`,
+    source: `腾讯详情K线 ${def.name} (${res.symbol})`,
     url: res.url,
-    status: `JSONP ${res.elapsedMs}ms`,
+    status: `${res.elapsedMs}ms`,
     rawPreview: res.rawPreview,
-    parsedSummary: `方式=JSONP | 耗时=${res.elapsedMs}ms (尝试${res.attempts}次) | ${res.points.length}根`,
+    parsedSummary: `方式=腾讯JSON(${transportTag()}) | 耗时=${res.elapsedMs}ms | ${res.points.length}根`,
     ok: true,
   });
 
@@ -1484,8 +1464,64 @@ export async function fetchIndexKlineSeries(
     id: indexId,
     range,
     points: res.points,
-    sourceLabel: `东财JSONP (${def.secid}${res.name ? ` · ${res.name}` : ''}) · ${res.elapsedMs}ms`,
+    sourceLabel: `腾讯财经 (${res.symbol}) · ${res.points.length}日 · ${res.elapsedMs}ms`,
   };
+}
+
+export interface FundNavHistoryPoint {
+  date: string; // YYYY-MM-DD
+  nav: number;  // DWJZ (单位净值)
+}
+
+/**
+ * Fetch official historical unit NAV series (DWJZ + FSRQ ONLY, never LJJZ)
+ * from Eastmoney `api.fund.eastmoney.com/f10/lsjz` sorted ascending by date.
+ */
+export async function fetchFundNavHistory(
+  fundCode: string,
+  pageSize = 90
+): Promise<FundNavHistoryPoint[]> {
+  if (!/^\d{6}$/.test(fundCode)) {
+    throw new Error(`无效基金代码：${fundCode}`);
+  }
+  const ts = Date.now();
+  const ep = getEndpointUrl(
+    'em-fund',
+    `/f10/lsjz?fundCode=${encodeURIComponent(fundCode)}&pageIndex=1&pageSize=${pageSize}&_t=${ts}`
+  );
+  const { res } = await httpGetTextWithRetry(
+    ep.url,
+    { headers: ep.headers, timeoutMs: 8000 },
+    1,
+    300
+  );
+  if (!res.ok) {
+    throw new Error(`基金 ${fundCode} 历史净值拉取失败 (HTTP ${res.status})`);
+  }
+  let json: {
+    Data?: {
+      LSJZList?: Array<{ FSRQ?: string; DWJZ?: string }>;
+    };
+  };
+  try {
+    json = JSON.parse(res.text);
+  } catch (err) {
+    throw new Error(`基金 ${fundCode} 历史净值 JSON 解析异常：${describeError(err)}`);
+  }
+
+  const list = json?.Data?.LSJZList || [];
+  const points: FundNavHistoryPoint[] = [];
+  for (const row of list) {
+    const date = String(row.FSRQ || '').trim();
+    const nav = parseFloat(String(row.DWJZ || ''));
+    if (!date || !Number.isFinite(nav) || nav <= 0) continue;
+    points.push({ date, nav: roundTo(nav, 4) });
+  }
+  if (points.length === 0) {
+    throw new Error(`基金 ${fundCode} 暂无可用官方历史净值 (DWJZ)`);
+  }
+  points.sort((a, b) => a.date.localeCompare(b.date));
+  return points;
 }
 
 

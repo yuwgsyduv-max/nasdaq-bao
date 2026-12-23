@@ -137,8 +137,11 @@ interface FundStoreState {
   confirmPendingTransaction: (txId: string, confirmNav: number) => void;
   deleteTransaction: (txId: string) => void;
 
-  // OCR Batch Import
-  importOcrItems: (items: OcrParsedItem[], options?: { overwriteExisting?: boolean }) => number;
+  // OCR Batch Import (fetches real official DWJZ before converting amount -> shares)
+  importOcrItems: (
+    items: OcrParsedItem[],
+    options?: { overwriteExisting?: boolean; onProgress?: (msg: string) => void }
+  ) => Promise<{ importedCount: number; skippedCount: number }>;
 
   // Plans
   addPlan: (params: {
@@ -915,45 +918,131 @@ export const useFundStore = create<FundStoreState>()(
         get().showToast('已移除流水记录', 'info');
       },
 
-      importOcrItems: (items, options) => {
+      importOcrItems: async (items, options) => {
         const overwriteExisting = options?.overwriteExisting ?? true;
+        const onProgress = options?.onProgress;
         const selected = items.filter((it) => it.selected && it.marketValue > 0);
-        if (selected.length === 0) return 0;
+        if (selected.length === 0) return { importedCount: 0, skippedCount: 0 };
         const today = formatDateISO(new Date());
 
-        selected.forEach((item) => {
+        // Step 1: Resolve official DWJZ for every unique 6-digit fund code (never default to nav = 1!)
+        const navMap = new Map<
+          string,
+          { unitNav: number; prevUnitNav: number; navDate: string }
+        >();
+        const codesToFetch = Array.from(
+          new Set(
+            selected
+              .map((it) => it.fundCode.trim())
+              .filter((c) => /^\d{6}$/.test(c))
+          )
+        );
+
+        // Reuse existing valid holding NAVs first? Prefer fresh official lsjz, fallback to existing holding > 0.
+        if (codesToFetch.length > 0) {
+          onProgress?.(`正在拉取 ${codesToFetch.length} 只基金官方单位净值 (DWJZ) 以反推份额...`);
+          const settled = await Promise.allSettled(
+            codesToFetch.map((code) => fetchOfficialFundNav(code))
+          );
+          settled.forEach((res, idx) => {
+            const code = codesToFetch[idx];
+            if (res.status === 'fulfilled' && res.value.unitNav > 0) {
+              navMap.set(code, {
+                unitNav: res.value.unitNav,
+                prevUnitNav:
+                  res.value.prevUnitNav > 0 ? res.value.prevUnitNav : res.value.unitNav,
+                navDate: res.value.navDate,
+              });
+            }
+          });
+        }
+
+        let importedCount = 0;
+        const skippedNames: string[] = [];
+
+        for (const item of selected) {
+          const cleanCode = item.fundCode.trim();
+          const hasValidCode = /^\d{6}$/.test(cleanCode);
           const account = get().addAccount(item.accountName || '支付宝');
-          const preset = FUND_PRESETS.find((f) => f.code === item.fundCode);
-          const marketType = item.marketType || preset?.marketType || inferMarketType(item.fundName, item.fundCode);
-          const benchmarkId = preset?.benchmarkId || inferBenchmarkId(item.fundName, marketType);
-          const refNav = preset?.referenceNav && preset.referenceNav > 0 ? preset.referenceNav : 1;
-          const navDate = preset?.navDate || getLatestWeekdayISO();
-          const costBasis = Math.max(0.01, roundTo(item.marketValue - item.holdingProfit, 2));
+          const preset = FUND_PRESETS.find((f) => f.code === cleanCode);
+          const existingSameCode = hasValidCode
+            ? get().holdings.find((h) => h.fundCode === cleanCode && h.latestNav > 0)
+            : undefined;
+
+          const official = navMap.get(cleanCode);
+          const refNav =
+            official?.unitNav ||
+            (existingSameCode && existingSameCode.latestNav > 0 ? existingSameCode.latestNav : 0);
+
+          // STRICT: Never default to nav = 1 (which would store yuan amount as shares!)
+          if (!(refNav > 0)) {
+            skippedNames.push(item.fundName);
+            continue;
+          }
+
+          const prevNav =
+            official?.prevUnitNav ||
+            (existingSameCode && existingSameCode.yesterdayNav > 0
+              ? existingSameCode.yesterdayNav
+              : refNav);
+          const navDate = official?.navDate || existingSameCode?.navDate || getLatestWeekdayISO();
+
+          const marketType =
+            item.marketType ||
+            preset?.marketType ||
+            inferMarketType(item.fundName, cleanCode);
+          const benchmarkId =
+            preset?.benchmarkId || inferBenchmarkId(item.fundName, marketType);
+
+          // Strictly derive shares & cost from official DWJZ
           const shares = roundTo(item.marketValue / refNav, 4);
-          const avgCost = shares > 0 ? roundTo(costBasis / shares, 4) : refNav;
-          const code = item.fundCode || `CUSTOM-${Math.floor(Math.random() * 9000 + 1000)}`;
+          const costBasis = !item.profitMissing
+            ? Math.max(0.01, roundTo(item.marketValue - item.holdingProfit, 2))
+            : roundTo(item.marketValue, 2);
+          const avgCost =
+            !item.profitMissing && shares > 0
+              ? roundTo(costBasis / shares, 4)
+              : roundTo(refNav, 4);
+
+          const code = hasValidCode ? cleanCode : `CUSTOM-${Math.floor(Math.random() * 9000 + 1000)}`;
           const normName = item.fundName.replace(/\s+/g, '').toUpperCase();
 
           const existing = overwriteExisting
             ? get().holdings.find(
                 (h) =>
                   h.accountId === account.id &&
-                  ((/^\d{6}$/.test(item.fundCode) && h.fundCode === item.fundCode) ||
+                  ((hasValidCode && h.fundCode === cleanCode) ||
                     h.fundName.replace(/\s+/g, '').toUpperCase() === normName)
               )
             : undefined;
+
           if (existing) {
             get().modifyHolding({
               holdingId: existing.id,
               shares,
               avgCost,
-              latestNav: existing.latestNav > 0 ? existing.latestNav : refNav,
-              yesterdayNav: existing.yesterdayNav > 0 ? existing.yesterdayNav : refNav,
+              latestNav: refNav,
+              yesterdayNav: prevNav,
               marketType,
-              navDate: existing.navDate || navDate,
+              navDate,
             });
+            set((s) => ({
+              holdings: s.holdings.map((h) =>
+                h.id === existing.id
+                  ? {
+                      ...h,
+                      fundName: item.fundName,
+                      fundCode: code,
+                      costBasis,
+                      navStatus: 'updated',
+                      navSource: 'lsjz',
+                      navUpdatedAt: `${navDate} 官方DWJZ`,
+                    }
+                  : h
+              ),
+            }));
           } else {
-            const newId = `h-ocr-${code}-${account.id}-${Date.now()}`;
+            const newId = `h-ocr-${code}-${account.id}-${Date.now()}-${Math.floor(Math.random() * 100)}`;
             set((s) => ({
               holdings: [
                 ...s.holdings,
@@ -968,16 +1057,16 @@ export const useFundStore = create<FundStoreState>()(
                   costBasis,
                   avgCost,
                   realizedProfit: 0,
-                  yesterdayNav: refNav,
+                  yesterdayNav: prevNav,
                   latestNav: refNav,
                   navDate,
                   navStatus: 'updated',
-                  navSource: 'init',
+                  navSource: 'lsjz',
                   trackingBeta: preset?.trackingBeta ?? 0.95,
                   defaultFeeRate: preset?.defaultFeeRate ?? MARKET_META[marketType].defaultFeeRate,
                   purchaseLimitText: preset?.purchaseLimitText ?? '不限购',
                   lastDcaDate: today,
-                  navUpdatedAt: `${navDate} OCR导入`,
+                  navUpdatedAt: `${navDate} 官方DWJZ`,
                 },
               ],
               transactions: [
@@ -997,16 +1086,24 @@ export const useFundStore = create<FundStoreState>()(
                   feeRate: 0,
                   nav: refNav,
                   shares,
-                  note: 'OCR批量导入持仓',
+                  note: `OCR批量导入（DWJZ ${refNav.toFixed(4)} 反推份额）`,
                 },
                 ...s.transactions,
               ],
             }));
           }
-        });
+          importedCount += 1;
+        }
 
-        get().showToast(`成功批量导入 ${selected.length} 只多资产基金`);
-        return selected.length;
+        if (skippedNames.length > 0) {
+          get().showToast(
+            `已入库 ${importedCount} 只；${skippedNames.length} 只未获取到官方净值(DWJZ)已跳过：${skippedNames[0].slice(0, 12)}`,
+            importedCount > 0 ? 'info' : 'error'
+          );
+        } else {
+          get().showToast(`已按官方净值(DWJZ)反推份额，成功入库 ${importedCount} 只基金`);
+        }
+        return { importedCount, skippedCount: skippedNames.length };
       },
 
       addPlan: (params) => {

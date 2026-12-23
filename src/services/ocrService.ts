@@ -310,9 +310,42 @@ function inferAccountFromFileName(name: string, fallback = '支付宝'): string 
   return fallback;
 }
 
+const CORE_THEME_TOKENS = [
+  '纳斯达克科技',
+  '纳斯达克100',
+  '标普500等权重',
+  '标普500',
+  '日经225',
+  '恒生科技',
+  '恒生指数',
+  '沪深300',
+  '创业板',
+  '科创50',
+  '中证500',
+  '中证1000',
+  '纳指科技',
+  '纳指100',
+  '黄金',
+  '红利',
+];
+
+const BOND_OR_CASH_WORDS = ['纯债', '短债', '债券', '债', '货币', '现金', '存单', '理财'];
+
+function normalizeThemeAlias(s: string): string {
+  return s
+    .replace(/纳指科技/g, '纳斯达克科技')
+    .replace(/纳指100/g, '纳斯达克100')
+    .replace(/纳指/g, '纳斯达克')
+    .replace(/[（()）\[\]【】\s]/g, '')
+    .toLowerCase();
+}
+
 /**
- * Fuzzy-match a fund name against Eastmoney FundSearch API while strictly checking
- * trailing share class (A / C / E / H / I / Y) so A/C classes are NEVER confused!
+ * Fuzzy-match a fund name against Eastmoney FundSearch API while strictly checking:
+ * 1. Core theme tokens (e.g. 纳斯达克科技 / 纳斯达克100 / 标普500 / 日经225)
+ * 2. Excluding bond / money-market funds when querying equity / QDII funds
+ * 3. Preferring RMB share class (人民币) over USD (美元现汇 / 美元) unless queried
+ * 4. Strict trailing share class (A / C / E / H / I / Y) so A/C classes are NEVER confused!
  */
 export async function matchFundCodeWithShareClass(
   fundName: string,
@@ -336,51 +369,102 @@ export async function matchFundCodeWithShareClass(
     };
   }
 
+  const normQuery = normalizeThemeAlias(cleanQuery);
+  const requiredThemes = CORE_THEME_TOKENS.filter((t) => normQuery.includes(normalizeThemeAlias(t)));
+  const primaryTheme = requiredThemes[0] ? normalizeThemeAlias(requiredThemes[0]) : '';
+  const queryIsBondOrCash = BOND_OR_CASH_WORDS.some((w) => normQuery.includes(w));
+  const queryMentionsUsd = /美元|usd/i.test(fundName);
+
   const scoreCandidate = (candName: string): number => {
     const candClass = extractShareClass(candName);
+    const normCand = normalizeThemeAlias(candName);
     let score = 0;
-    // Strict share-class preservation: strong bonus on exact match, heavy penalty on A/C mismatch!
+
+    // 1. Strict core theme token check
+    if (primaryTheme) {
+      if (normCand.includes(primaryTheme)) {
+        score += 60;
+      } else {
+        // Hard reject unrelated funds when a clear theme exists
+        return -500;
+      }
+    }
+    // Check extra themes (e.g. 等权重)
+    for (const theme of requiredThemes.slice(1)) {
+      if (normCand.includes(normalizeThemeAlias(theme))) score += 20;
+    }
+
+    // 2. Reject bond / money-market funds when query is equity / QDII / index
+    if (!queryIsBondOrCash && BOND_OR_CASH_WORDS.some((w) => normCand.includes(w))) {
+      return -500;
+    }
+
+    // 3. Strict share-class preservation: strong bonus on exact match, heavy penalty on mismatch!
     if (targetClass && candClass) {
       if (targetClass === candClass) score += 50;
-      else score -= 80;
+      else score -= 120;
+    } else if (!targetClass && candClass) {
+      score -= 15;
     }
-    const a = cleanQuery.toLowerCase().replace(/\s+/g, '');
-    const b = candName.toLowerCase().replace(/[（()）\[\]【】\s]/g, '');
-    if (a === b) score += 40;
-    else if (b.includes(a) || a.includes(b)) score += 25;
-    // Shared core prefix bonus
+
+    // 4. Currency class preference: strongly prefer 人民币 over 美元现汇 / 美元
+    if (!queryMentionsUsd) {
+      if (candName.includes('人民币')) score += 28;
+      if (/美元现汇|美元现钞|美元/.test(candName)) score -= 65;
+    }
+
+    // 5. Exact / substring / company prefix match
+    if (normQuery === normCand) score += 45;
+    else if (normCand.includes(normQuery) || normQuery.includes(normCand)) score += 25;
+
+    // Company prefix (first 2-4 Chinese chars)
+    const companyPrefix = normQuery.slice(0, 2);
+    if (companyPrefix.length === 2 && normCand.startsWith(companyPrefix)) {
+      score += 20;
+    }
+
     let shared = 0;
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      if (a[i] === b[i]) shared += 1;
+    for (let i = 0; i < Math.min(normQuery.length, normCand.length); i++) {
+      if (normQuery[i] === normCand[i]) shared += 1;
     }
-    score += shared * 2;
+    score += shared * 1.5;
     return score;
   };
 
-  // 1. Live Eastmoney FundSearch fuzzy match
-  const searchKey = cleanQuery.replace(/[ACEHIY]类?$/i, '').trim() || cleanQuery;
-  try {
-    const searchRes = await searchFundsEastmoney(searchKey, 4500);
-    if (searchRes.results.length > 0) {
-      const ranked = [...searchRes.results].sort((x, y) => scoreCandidate(y.name) - scoreCandidate(x.name));
-      const best = ranked[0];
-      if (scoreCandidate(best.name) >= 20) {
-        return {
-          code: best.code,
-          matchedName: best.name,
-          marketType: best.marketType,
-          matchedShareClass: extractShareClass(best.name),
-        };
-      }
-    }
-  } catch {
-    // Proceed to static metadata catalog check (code/name metadata only, never fake NAVs)
+  // Build search keyword (prefer shorter clean theme + company when OCR name is very long)
+  const searchKeyBase = cleanQuery.replace(/QDII/gi, '').replace(/[ACEHIY]类?$/i, '').trim() || cleanQuery;
+  const searchKeys = [searchKeyBase];
+  if (searchKeyBase.includes('市值加权')) {
+    searchKeys.push(searchKeyBase.replace(/市值加权/g, '').trim());
   }
 
-  // 2. Local static metadata catalog match (codes/names only, strict A/C/E check)
+  // 1. Live Eastmoney FundSearch fuzzy match
+  for (const key of searchKeys) {
+    if (!key) continue;
+    try {
+      const searchRes = await searchFundsEastmoney(key, 4500);
+      if (searchRes.results.length > 0) {
+        const ranked = [...searchRes.results].sort((x, y) => scoreCandidate(y.name) - scoreCandidate(x.name));
+        const best = ranked[0];
+        const bestScore = scoreCandidate(best.name);
+        if (bestScore >= 60) {
+          return {
+            code: best.code,
+            matchedName: best.name,
+            marketType: best.marketType,
+            matchedShareClass: extractShareClass(best.name),
+          };
+        }
+      }
+    } catch {
+      // Proceed to next search key or local static metadata catalog
+    }
+  }
+
+  // 2. Local static metadata catalog match (codes/names only, strict theme + A/C/E check)
   const presetRanked = [...FUND_PRESETS].sort((x, y) => scoreCandidate(y.name) - scoreCandidate(x.name));
   const bestPreset = presetRanked[0];
-  if (bestPreset && scoreCandidate(bestPreset.name) >= 40) {
+  if (bestPreset && scoreCandidate(bestPreset.name) >= 80) {
     return {
       code: bestPreset.code,
       matchedName: bestPreset.name,
@@ -389,6 +473,7 @@ export async function matchFundCodeWithShareClass(
     };
   }
 
+  // Unmatched -> return empty code so review UI flags it for manual confirmation
   return {
     code: '',
     matchedName: fundName,
@@ -518,9 +603,11 @@ export async function recognizeHoldingsOfflineBatch(
         targetClass && matched.matchedShareClass && targetClass !== matched.matchedShareClass
       );
       const finalCode = classMismatch ? '' : matched.code;
+      const finalName = finalCode && matched.matchedName ? matched.matchedName : item.fundName;
       const finalConf = classMismatch ? Math.min(item.confidence, 0.65) : item.confidence;
       return {
         ...item,
+        fundName: finalName,
         fundCode: finalCode,
         marketType: matched.marketType,
         confidence: finalConf,
