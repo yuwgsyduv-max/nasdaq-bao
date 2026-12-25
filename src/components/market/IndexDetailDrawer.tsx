@@ -222,15 +222,17 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
             </div>
           </div>
 
-          {/* Range Switcher Pills */}
-          <SlidingSegmentedControl
-            value={range}
-            onChange={setRange}
-            variant="dark"
-            size="sm"
-            ariaLabel="K线时间周期"
-            options={RANGE_OPTIONS.map((opt) => ({ value: opt.id, label: opt.label }))}
-          />
+          {/* Range Switcher Pills (hidden for FX/Gold without K-line source) */}
+          {quote.id !== 'usdcnh' && quote.id !== 'au9999' && quote.id !== 'xau' && (
+            <SlidingSegmentedControl
+              value={range}
+              onChange={setRange}
+              variant="dark"
+              size="sm"
+              ariaLabel="K线时间周期"
+              options={RANGE_OPTIONS.map((opt) => ({ value: opt.id, label: opt.label }))}
+            />
+          )}
 
           {/* Historical K-line Area Chart */}
           <div className="rounded-[24px] bg-[#F4F4F2] p-3">
@@ -246,7 +248,8 @@ export const IndexDetailDrawer: React.FC<IndexDetailDrawerProps> = ({
                     该品种暂仅支持实时行情快照
                   </div>
                   <div className="text-[11px] text-[#8A8A86] leading-snug">
-                    暂无历史 K 线数据源，上方实时点位与今开 / 最高 / 最低均为东财实盘快照。
+                    暂无历史 K 线数据源，上方实时点位与今开 / 最高 / 最低均为
+                    {quote.source === 'eastmoney' ? '东财' : SOURCE_LABEL[quote.source] || '实时'}实盘快照。
                   </div>
                 </div>
               ) : (

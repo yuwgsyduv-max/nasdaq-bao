@@ -54,6 +54,12 @@ const proxyConfig = {
     rewrite: (path: string) => path.replace(/^\/api\/qq-qt/, ''),
     headers: { ...sharedHeaders, Referer: 'https://gu.qq.com/' },
   },
+  '/api/qq-proxy': {
+    target: 'https://proxy.finance.qq.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/qq-proxy/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://gu.qq.com/' },
+  },
   '/api/sina-fx-kline': {
     target: 'https://vip.stock.finance.sina.com.cn',
     changeOrigin: true,
@@ -92,7 +98,7 @@ const buildTimeLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
 export default defineConfig({
   plugins: [react()],
   define: {
-    __APP_VERSION__: JSON.stringify('v24'),
+    __APP_VERSION__: JSON.stringify('v25'),
     __GIT_SHA__: JSON.stringify(readGitShortSha()),
     __BUILD_TIME__: JSON.stringify(buildTimeLabel),
   },

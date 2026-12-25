@@ -163,7 +163,7 @@ async function httpGetText(
 }
 
 function getEndpointUrl(
-  kind: 'em-push2' | 'em-push2delay' | 'em-push2his' | 'em-fund' | 'em-cdn' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline' | 'qq-qt',
+  kind: 'em-push2' | 'em-push2delay' | 'em-push2his' | 'em-fund' | 'em-cdn' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline' | 'qq-qt' | 'qq-proxy',
   path: string,
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
@@ -242,6 +242,16 @@ function getEndpointUrl(
   if (kind === 'qq-qt') {
     const base = native ? 'https://qt.gtimg.cn' : '/api/qq-qt';
     return { url: `${base}${path}`, headers: { Referer: 'https://gu.qq.com/' } };
+  }
+  if (kind === 'qq-proxy') {
+    const base = native ? 'https://proxy.finance.qq.com' : '/api/qq-proxy';
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://gu.qq.com/',
+        ...(native ? { 'User-Agent': CHROME_UA } : {}),
+      },
+    };
   }
   if (kind === 'sina') {
     const base = native ? 'https://hq.sinajs.cn' : '/api/sina';
@@ -1007,9 +1017,12 @@ export function parseTencentKlinePayload(
 }
 
 /**
- * Fetch daily OHLC K-lines from Tencent Finance UTF-8 JSON endpoint:
- * - US indices (`us.NDX`, `us.INX`) use `/appstock/app/usfqkline/get`
- * - A-share / HK indices (`sh000001`, `sh000300`, `sz399006`, `sh000688`, `hkHSI`, `hkHSTECH`) use `/appstock/app/fqkline/get`
+ * Fetch daily OHLC K-lines from Tencent Finance UTF-8 JSON endpoints:
+ * - US indices (`us.NDX`, `us.INX`) -> `/appstock/app/usfqkline/get`
+ * - A-share / HK indices (`sh000001`, `sh000300`, `sz399006`, `sh000688`, `hkHSI`, `hkHSTECH`) ->
+ *   1. `proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get`
+ *   2. `web.ifzq.gtimg.cn/appstock/app/kline/kline`
+ *   3. `web.ifzq.gtimg.cn/appstock/app/fqkline/get`
  */
 export async function fetchTencentDailyKline(
   indexId: CoreIndexId,
@@ -1020,32 +1033,79 @@ export async function fetchTencentDailyKline(
     throw new Error(`暂不支持该标的的腾讯历史日 K 线（外汇/贵金属暂缺日K源）`);
   }
 
-  const endpointPath = mapping.isUs
-    ? `/appstock/app/usfqkline/get?param=${encodeURIComponent(`${mapping.symbol},day,,,${limit},qfq`)}&_=${Date.now()}`
-    : `/appstock/app/fqkline/get?param=${encodeURIComponent(`${mapping.symbol},day,,,${limit},qfq`)}&_=${Date.now()}`;
+  const ts = Date.now();
+  const candidates: Array<{ kind: 'qq-proxy' | 'qq-kline'; path: string }> = mapping.isUs
+    ? [
+        {
+          kind: 'qq-kline',
+          path: `/appstock/app/usfqkline/get?param=${mapping.symbol},day,,,${limit},qfq&_=${ts}`,
+        },
+      ]
+    : [
+        {
+          kind: 'qq-proxy',
+          path: `/ifzqgtimg/appstock/app/newfqkline/get?param=${mapping.symbol},day,,,${limit},qfq&_=${ts}`,
+        },
+        {
+          kind: 'qq-kline',
+          path: `/appstock/app/kline/kline?param=${mapping.symbol},day,,,${limit}&_=${ts}`,
+        },
+        {
+          kind: 'qq-kline',
+          path: `/appstock/app/fqkline/get?param=${mapping.symbol},day,,,${limit},qfq&_=${ts}`,
+        },
+      ];
 
-  const ep = getEndpointUrl('qq-kline', endpointPath);
-  const start = Date.now();
-  const { res } = await httpGetTextWithRetry(
-    ep.url,
-    { headers: ep.headers, timeoutMs: 8500 },
-    1,
-    300
-  );
-  const elapsedMs = Date.now() - start;
-
-  if (!res.ok) {
-    throw new Error(`腾讯 K 线接口返回 HTTP ${res.status} (${mapping.symbol})`);
+  let lastErr = '';
+  for (const cand of candidates) {
+    const ep = getEndpointUrl(cand.kind, cand.path);
+    const start = Date.now();
+    try {
+      const { res } = await httpGetTextWithRetry(
+        ep.url,
+        { headers: ep.headers, timeoutMs: 8500 },
+        1,
+        300
+      );
+      const elapsedMs = Date.now() - start;
+      if (!res.ok) {
+        lastErr = `腾讯 K 线接口返回 HTTP ${res.status} (${mapping.symbol})`;
+        logDebug({
+          id: `qq-kline-try-${mapping.symbol}-${ts}`,
+          timestamp: formatShortTime(),
+          source: `腾讯K线尝试 (${mapping.symbol})`,
+          url: ep.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 160),
+          parsedSummary: `HTTP ${res.status}，尝试下一备用路由`,
+          ok: false,
+        });
+        continue;
+      }
+      const points = parseTencentKlinePayload(res.text, mapping.symbol);
+      return {
+        symbol: mapping.symbol,
+        points,
+        url: ep.url,
+        elapsedMs,
+        rawPreview: res.text.slice(0, 220),
+      };
+    } catch (err) {
+      lastErr = describeError(err);
+      logDebug({
+        id: `qq-kline-try-${mapping.symbol}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `腾讯K线尝试 (${mapping.symbol})`,
+        url: ep.url,
+        status: 'ERR',
+        rawPreview: lastErr,
+        parsedSummary: `请求异常（${lastErr}），尝试下一备用路由`,
+        ok: false,
+      });
+    }
   }
 
-  const points = parseTencentKlinePayload(res.text, mapping.symbol);
-  return {
-    symbol: mapping.symbol,
-    points,
-    url: ep.url,
-    elapsedMs,
-    rawPreview: res.text.slice(0, 220),
-  };
+  throw new Error(lastErr || `腾讯 K 线接口全部路由失败 (${mapping.symbol})`);
 }
 
 async function fetchTencentKlineHigh(
