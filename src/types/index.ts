@@ -156,6 +156,10 @@ export interface Transaction {
   note?: string;
   source?: 'manual' | 'auto_dca' | 'ocr' | 'init';
   idempotencyKey?: string;
+  autoConfirm?: boolean;
+  settledBy?: 'auto' | 'manual';
+  needsReview?: boolean;
+  reviewReason?: string;
 }
 
 export interface AutoInvestPlan {

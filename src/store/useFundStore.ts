@@ -43,6 +43,7 @@ import {
 import { formatShortTime } from '../utils/format';
 import { computeOrderSchedule, getExpectedConfirmDate, inferBenchmarkId, inferMarketType, MARKET_META } from '../utils/marketRules';
 import { buildAutoDcaIdempotencyKey, getDueAutoDcaDates } from '../utils/autoDca';
+import { settlePendingBuyOrdersPure, type NavPointLite } from '../utils/pendingSettlement';
 
 interface ToastState {
   message: string;
@@ -69,6 +70,7 @@ interface FundStoreState {
   navError: string | null;
   failedNavCodes: string[];
   navSyncTimestamps: Record<string, number>;
+  navHistoryByCode: Record<string, NavPointLite[]>;
   debugLogs: MarketDebugLog[];
   toast: ToastState | null;
 
@@ -96,6 +98,7 @@ interface FundStoreState {
   // Market & Refresh
   refreshValuation: (options?: { silent?: boolean }) => Promise<void>;
   refreshOfficialNavs: (options?: { onlyCodes?: string[]; force?: boolean }) => Promise<void>;
+  settlePendingBuyOrders: (options?: { silent?: boolean }) => number;
   updateMarketManual: (
     patch: Partial<Pick<MarketSnapshot, 'ndxChangePct' | 'ndxFuturesChangePct' | 'usdCnhChangePct' | 'ndxPrice' | 'usdCnhPrice'>>
   ) => void;
@@ -120,6 +123,7 @@ interface FundStoreState {
     expectedConfirmDate?: string;
     type: TxType;
     status: TxStatus;
+    autoConfirm?: boolean;
     trackingBeta?: number;
     positionRatio?: number;
     purchaseLimitText?: string;
@@ -161,6 +165,8 @@ interface FundStoreState {
   backfillProfitCalendar: (calendarDateMode?: 'fsrq' | 'update') => Promise<number>;
   deleteHolding: (holdingId: string) => void;
   confirmPendingTransaction: (txId: string, confirmNav: number, overrideShares?: number) => void;
+  resolveNeedsReviewOrder: (txId: string, confirmNav: number, confirmDate?: string, overrideShares?: number) => void;
+  calibrateTransactionShares: (txId: string, actualShares: number) => void;
   deleteTransaction: (txId: string) => void;
 
   // OCR Batch Import (fetches real official DWJZ before converting amount -> shares)
@@ -281,6 +287,7 @@ export const useFundStore = create<FundStoreState>()(
       navError: null,
       failedNavCodes: [],
       navSyncTimestamps: {},
+      navHistoryByCode: {},
       debugLogs: [],
       toast: null,
 
@@ -474,8 +481,6 @@ export const useFundStore = create<FundStoreState>()(
           }
         }
 
-        let autoConfirmedCount = 0;
-
         // If this was a targeted incremental retry, merge with previous failed codes
         const nextFailedCodes =
           options?.onlyCodes && options.onlyCodes.length > 0
@@ -502,69 +507,64 @@ export const useFundStore = create<FundStoreState>()(
                 .join('、')}${nextFailedCodes.length > 2 ? '等' : ''}），已暂用缓存`
             : null;
 
-        set((s) => {
-          const nextTransactions = s.transactions.map((t) => ({ ...t }));
-          const pendingAddsByHolding = new Map<string, { addedShares: number; addedCost: number }>();
+        const mergedHistoryByCode: Record<string, NavPointLite[]> = {
+          ...(get().navHistoryByCode || {}),
+        };
+        for (const [code, ok] of successMap.entries()) {
+          const prevPts = mergedHistoryByCode[code] || [];
+          const incomingPts: NavPointLite[] =
+            ok.navHistory && ok.navHistory.length > 0
+              ? ok.navHistory
+              : [{ date: ok.navDate, nav: ok.unitNav }];
+          const byDate = new Map<string, number>();
+          for (const p of prevPts) if (p.date && p.nav > 0) byDate.set(p.date, p.nav);
+          for (const p of incomingPts) if (p.date && p.nav > 0) byDate.set(p.date, p.nav);
+          mergedHistoryByCode[code] = Array.from(byDate.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .slice(-90)
+            .map(([date, nav]) => ({ date, nav }));
+        }
 
-          for (let i = 0; i < nextTransactions.length; i++) {
-            const tx = nextTransactions[i];
-            if (tx.status !== 'pending' || (tx.type !== 'buy' && tx.type !== 'dca')) continue;
-            const ok = successMap.get(tx.fundCode);
-            if (!ok || !(ok.unitNav > 0)) continue;
-            const targetDate = tx.targetNavDate || tx.date;
-            if (targetDate && ok.navDate >= targetDate) {
-              const { fee, confirmedShares } = calculateBuyOrder(tx.amount, ok.unitNav, tx.feeRate);
-              nextTransactions[i] = {
-                ...tx,
-                status: 'confirmed',
-                confirmDate: ok.navDate,
-                nav: ok.unitNav,
-                fee,
-                shares: confirmedShares,
-                note: `${tx.note ? tx.note + ' · ' : ''}官方${ok.navDate}自动转正`,
+        let settledCount = 0;
+        let settledNames: string[] = [];
+
+        set((s) => {
+          const updatedHoldingsPreSettle = s.holdings.map((h) => {
+            const ok = successMap.get(h.fundCode);
+            if (ok) {
+              return {
+                ...h,
+                latestNav: ok.unitNav,
+                yesterdayNav: ok.prevUnitNav,
+                navDate: ok.navDate,
+                navStatus: 'updated' as const,
+                navSource: ok.navSource || ('lsjz' as const),
+                navError: undefined,
+                navUpdatedAt:
+                  ok.navSource === 'pingzhongdata'
+                    ? `${ok.navDate} 备用CDN`
+                    : `${ok.navDate} 官方DWJZ`,
               };
-              const prev = pendingAddsByHolding.get(tx.holdingId) || { addedShares: 0, addedCost: 0 };
-              pendingAddsByHolding.set(tx.holdingId, {
-                addedShares: prev.addedShares + confirmedShares,
-                addedCost: prev.addedCost + tx.amount,
-              });
-              autoConfirmedCount += 1;
             }
-          }
+            const failMsg = failMap.get(h.fundCode);
+            return failMsg ? { ...h, navError: failMsg } : h;
+          });
+
+          const settled = settlePendingBuyOrdersPure({
+            holdings: updatedHoldingsPreSettle,
+            transactions: s.transactions,
+            navHistoryByCode: mergedHistoryByCode,
+          });
+          settledCount = settled.settledCount;
+          settledNames = settled.settledFundNames;
 
           return {
             isNavRefreshing: false,
-            transactions: nextTransactions,
+            transactions: settled.transactions,
+            holdings: settled.holdings,
             failedNavCodes: nextFailedCodes,
             navSyncTimestamps: nextSyncTimestamps,
-            holdings: s.holdings.map((h) => {
-              const ok = successMap.get(h.fundCode);
-              const pendingAdd = pendingAddsByHolding.get(h.id);
-              const nextShares = pendingAdd ? h.shares + pendingAdd.addedShares : h.shares;
-              const nextCostBasis = pendingAdd ? h.costBasis + pendingAdd.addedCost : h.costBasis;
-              const nextAvgCost = pendingAdd && nextShares > 0 ? nextCostBasis / nextShares : h.avgCost;
-              if (ok) {
-                return {
-                  ...h,
-                  shares: nextShares,
-                  costBasis: nextCostBasis,
-                  avgCost: nextAvgCost,
-                  latestNav: ok.unitNav,
-                  yesterdayNav: ok.prevUnitNav,
-                  navDate: ok.navDate,
-                  navStatus: 'updated',
-                  navSource: ok.navSource || 'lsjz',
-                  navError: undefined,
-                  navUpdatedAt:
-                    ok.navSource === 'pingzhongdata'
-                      ? `${ok.navDate} 备用CDN`
-                      : `${ok.navDate} 官方DWJZ`,
-                };
-              }
-              // Gracefully keep cached NAV on failure; attach lightweight note
-              const failMsg = failMap.get(h.fundCode);
-              return failMsg ? { ...h, navError: failMsg } : h;
-            }),
+            navHistoryByCode: mergedHistoryByCode,
             watchlist: s.watchlist.map((w) => {
               const ok = successMap.get(w.code);
               if (ok) {
@@ -586,9 +586,38 @@ export const useFundStore = create<FundStoreState>()(
           };
         });
 
-        if (autoConfirmedCount > 0) {
-          get().showToast(`有 ${autoConfirmedCount} 笔在途定投已按官方 DWJZ 自动确认转正`);
+        if (settledCount > 0) {
+          const preview = settledNames.slice(0, 2).map((n) => (n.length > 10 ? `${n.slice(0, 10)}…` : n)).join('、');
+          get().showToast(
+            `已按官方 FSRQ 净值自动确认 ${settledCount} 笔在途订单（${preview}${settledNames.length > 2 ? '等' : ''}）`
+          );
         }
+      },
+
+      settlePendingBuyOrders: (options) => {
+        const s = get();
+        const settled = settlePendingBuyOrdersPure({
+          holdings: s.holdings,
+          transactions: s.transactions,
+          navHistoryByCode: s.navHistoryByCode || {},
+        });
+        if (settled.settledCount === 0 && settled.needsReviewCount === 0) return 0;
+
+        set({
+          holdings: settled.holdings,
+          transactions: settled.transactions,
+        });
+
+        if (settled.settledCount > 0 && !options?.silent) {
+          const preview = settled.settledFundNames
+            .slice(0, 2)
+            .map((n) => (n.length > 10 ? `${n.slice(0, 10)}…` : n))
+            .join('、');
+          get().showToast(
+            `已自动确认 ${settled.settledCount} 笔在途订单（${preview}${settled.settledFundNames.length > 2 ? '等' : ''}）`
+          );
+        }
+        return settled.settledCount;
       },
 
       refreshValuation: async (options) => {
@@ -887,6 +916,8 @@ export const useFundStore = create<FundStoreState>()(
           shares: params.status === 'confirmed' && safeNav > 0 ? confirmedShares : 0,
           source: params.source || 'manual',
           idempotencyKey: params.idempotencyKey,
+          autoConfirm: params.status === 'pending' ? (params.autoConfirm ?? true) : undefined,
+          settledBy: params.status === 'confirmed' ? 'manual' : undefined,
           note:
             params.note ||
             (params.status === 'pending'
@@ -1218,6 +1249,9 @@ export const useFundStore = create<FundStoreState>()(
                   nav: safeNav,
                   fee,
                   shares: confirmedShares,
+                  settledBy: 'manual',
+                  needsReview: false,
+                  reviewReason: undefined,
                   note: `${t.note ? t.note + ' · ' : ''}已确认${overrideShares ? '（核对实得份额）' : ''}`,
                 }
               : t
@@ -1236,6 +1270,78 @@ export const useFundStore = create<FundStoreState>()(
           }),
         }));
         get().showToast(`在途份额已确认：+${confirmedShares.toFixed(2)} 份`);
+      },
+
+      resolveNeedsReviewOrder: (txId, confirmNav, confirmDate, overrideShares) => {
+        const tx = get().transactions.find((t) => t.id === txId);
+        if (!tx || tx.status !== 'pending') return;
+        const safeNav = confirmNav > 0 ? confirmNav : tx.nav;
+        const calc = calculateBuyOrder(tx.amount, safeNav > 0 ? safeNav : 1, tx.feeRate);
+        const confirmedShares =
+          typeof overrideShares === 'number' && Number.isFinite(overrideShares) && overrideShares > 0
+            ? overrideShares
+            : calc.confirmedShares;
+        const resolvedDate = confirmDate || formatDateISO(new Date());
+
+        set((s) => ({
+          transactions: s.transactions.map((t) =>
+            t.id === txId
+              ? {
+                  ...t,
+                  status: 'confirmed',
+                  confirmDate: resolvedDate,
+                  nav: safeNav,
+                  fee: calc.fee,
+                  shares: confirmedShares,
+                  settledBy: 'manual',
+                  needsReview: false,
+                  reviewReason: undefined,
+                  note: `${t.note ? t.note + ' · ' : ''}按次一有效净值(${resolvedDate})确认`,
+                }
+              : t
+          ),
+          holdings: s.holdings.map((h) => {
+            if (h.id !== tx.holdingId) return h;
+            const nextShares = h.shares + confirmedShares;
+            const nextCostBasis = h.costBasis + tx.amount;
+            return {
+              ...h,
+              shares: nextShares,
+              costBasis: nextCostBasis,
+              avgCost: nextShares > 0 ? nextCostBasis / nextShares : 0,
+            };
+          }),
+        }));
+        get().showToast(`已按 ${resolvedDate} 净值确认：+${confirmedShares.toFixed(4)} 份`);
+      },
+
+      calibrateTransactionShares: (txId, actualShares) => {
+        if (!Number.isFinite(actualShares) || actualShares <= 0) return;
+        const tx = get().transactions.find((t) => t.id === txId);
+        if (!tx || tx.status !== 'confirmed' || (tx.type !== 'buy' && tx.type !== 'dca')) return;
+        const deltaShares = actualShares - tx.shares;
+
+        set((s) => ({
+          transactions: s.transactions.map((t) =>
+            t.id === txId
+              ? {
+                  ...t,
+                  shares: actualShares,
+                  note: `${t.note ? t.note.replace(/ · 份额已校准.*$/, '') + ' · ' : ''}份额已校准(${actualShares.toFixed(4)}份)`,
+                }
+              : t
+          ),
+          holdings: s.holdings.map((h) => {
+            if (h.id !== tx.holdingId) return h;
+            const nextShares = Math.max(0, h.shares + deltaShares);
+            return {
+              ...h,
+              shares: nextShares,
+              avgCost: nextShares > 0 ? h.costBasis / nextShares : h.avgCost,
+            };
+          }),
+        }));
+        get().showToast(`已校准实得份额为 ${actualShares.toFixed(4)} 份`);
       },
 
       deleteTransaction: (txId) => {
@@ -1574,6 +1680,7 @@ export const useFundStore = create<FundStoreState>()(
               shares: 0,
               source: 'auto_dca',
               idempotencyKey,
+              autoConfirm: true,
               note: `自动定投（预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`,
             });
 
@@ -1746,6 +1853,7 @@ export const useFundStore = create<FundStoreState>()(
           navError: null,
           failedNavCodes: [],
           navSyncTimestamps: {},
+          navHistoryByCode: {},
           debugLogs: [],
           settings: resetSettings ? { ...DEFAULT_SETTINGS } : s.settings,
           activeAccountId: 'all',
@@ -1770,6 +1878,7 @@ export const useFundStore = create<FundStoreState>()(
         transactions: state.transactions,
         plans: state.plans,
         navSyncTimestamps: state.navSyncTimestamps,
+        navHistoryByCode: state.navHistoryByCode,
         market: {
           ...state.market,
           debugLogs: [],

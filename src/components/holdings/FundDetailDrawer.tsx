@@ -40,6 +40,7 @@ import {
   getTrendStyle,
 } from '../../utils/format';
 import { formatShortNavDate, MARKET_META } from '../../utils/marketRules';
+import { getNextValidNavPoint } from '../../utils/pendingSettlement';
 import type { Holding, MarketType, WatchlistFund } from '../../types';
 
 interface FundDetailDrawerProps {
@@ -63,11 +64,14 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
   const market = useFundStore((s) => s.market);
   const transactions = useFundStore((s) => s.transactions);
   const dailyHistory = useFundStore((s) => s.dailyHistory);
+  const navHistoryByCode = useFundStore((s) => s.navHistoryByCode);
   const hideAmount = useFundStore((s) => s.settings.hideAmount);
   const modifyHolding = useFundStore((s) => s.modifyHolding);
   const deleteHolding = useFundStore((s) => s.deleteHolding);
   const recordDividend = useFundStore((s) => s.recordDividend);
   const confirmPendingTransaction = useFundStore((s) => s.confirmPendingTransaction);
+  const resolveNeedsReviewOrder = useFundStore((s) => s.resolveNeedsReviewOrder);
+  const calibrateTransactionShares = useFundStore((s) => s.calibrateTransactionShares);
   const deleteTransaction = useFundStore((s) => s.deleteTransaction);
 
   const [panel, setPanel] = useState<'overview' | 'edit' | 'txs'>('overview');
@@ -824,71 +828,143 @@ export const FundDetailDrawer: React.FC<FundDetailDrawerProps> = ({
           {fundTxs.length === 0 ? (
             <div className="text-xs text-[#8A8A86] text-center py-6">暂无交易记录</div>
           ) : (
-            fundTxs.map((tx) => (
-              <div
-                key={tx.id}
-                className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-[#111111] font-bold">
-                      {tx.type === 'dca' ? '定投' : tx.type === 'buy' ? '加仓' : tx.type === 'sell' ? '减仓' : '底仓'}
-                    </span>
-                    {tx.status === 'pending' && (
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#FCE89C] text-[#5C4406] font-semibold">
-                        在途 · 预计{formatShortNavDate(tx.confirmDate)}确认
-                      </span>
-                    )}
-                    <span className="text-xs font-semibold text-[#111111] tabular">{tx.date}</span>
-                  </div>
-                  <div className="text-[10px] text-[#8A8A86] mt-1 truncate">{tx.note}</div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <div className="text-right tabular">
-                    <div className="text-xs font-bold text-[#111111]">
-                      {tx.type === 'sell' ? '+' : '-'}¥{formatCurrency(tx.amount, hideAmount)}
+            fundTxs.map((tx) => {
+              const nextValidNav = tx.needsReview
+                ? getNextValidNavPoint(navHistoryByCode[tx.fundCode], tx.targetNavDate || tx.date)
+                : null;
+              return (
+                <div
+                  key={tx.id}
+                  className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-[#111111] font-bold">
+                          {tx.type === 'dca' ? '定投' : tx.type === 'buy' ? '加仓' : tx.type === 'sell' ? '减仓' : '底仓'}
+                        </span>
+                        {tx.status === 'pending' ? (
+                          tx.needsReview ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#FCE8E8] text-[#9E2A2B] font-bold">
+                              {tx.reviewReason || '该日无净值/可能休市'}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#FCE89C] text-[#5C4406] font-semibold">
+                              在途{tx.autoConfirm !== false ? '·自动确认' : ''} · 预计{formatShortNavDate(tx.confirmDate)}确认
+                            </span>
+                          )
+                        ) : tx.settledBy === 'auto' ? (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-bold">
+                            自动确认
+                          </span>
+                        ) : null}
+                        <span className="text-xs font-semibold text-[#111111] tabular">{tx.date}</span>
+                      </div>
+                      <div className="text-[10px] text-[#8A8A86] mt-1 truncate">{tx.note}</div>
                     </div>
-                    <div className="text-[10px] text-[#8A8A86]">
-                      {tx.status === 'confirmed' ? `${tx.shares > 0 ? '+' : ''}${tx.shares.toFixed(2)}份` : '待确认'}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right tabular">
+                        <div className="text-xs font-bold text-[#111111]">
+                          {tx.type === 'sell' ? '+' : '-'}¥{formatCurrency(tx.amount, hideAmount)}
+                        </div>
+                        <div className="text-[10px] text-[#8A8A86]">
+                          {tx.status === 'confirmed' ? `${tx.shares > 0 ? '+' : ''}${tx.shares.toFixed(4)}份` : '待确认'}
+                        </div>
+                      </div>
+                      {tx.status === 'pending' && !tx.needsReview ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const navBase = holding.latestNav > 0 ? holding.latestNav : tx.nav;
+                            const estShares = navBase > 0 ? (tx.amount / (1 + tx.feeRate)) / navBase : 0;
+                            const input = window.prompt(
+                              `核对确认「${tx.fundName}」\n买入 ¥${tx.amount.toFixed(2)}，留空按官方净值 ${navBase.toFixed(4)} 外扣法自动算份额；或直接输入支付宝实得份额：`,
+                              estShares > 0 ? estShares.toFixed(4) : ''
+                            );
+                            if (input === null) return;
+                            const parsedShares = parseFloat(input.trim());
+                            confirmPendingTransaction(
+                              tx.id,
+                              navBase,
+                              Number.isFinite(parsedShares) && parsedShares > 0 ? parsedShares : undefined
+                            );
+                          }}
+                          className="px-2.5 h-7 rounded-full bg-[#C7E96E] text-[#1D3B0A] text-[10px] font-bold flex items-center gap-1 shrink-0"
+                          title="核对确认份额"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          确认
+                        </button>
+                      ) : tx.status === 'confirmed' ? (
+                        <div className="flex items-center gap-1">
+                          {(tx.type === 'buy' || tx.type === 'dca') && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const input = window.prompt(
+                                  `校准实得份额（${tx.fundName} ${tx.confirmDate || tx.date}）\n当前记录：${tx.shares.toFixed(4)} 份，输入支付宝实际确认份额以修正尾差：`,
+                                  tx.shares.toFixed(4)
+                                );
+                                if (input === null) return;
+                                const next = parseFloat(input.trim());
+                                if (Number.isFinite(next) && next > 0) {
+                                  calibrateTransactionShares(tx.id, next);
+                                }
+                              }}
+                              className="px-2 h-6 rounded-full bg-white text-[#111111] text-[9.5px] font-bold border border-black/10 shrink-0"
+                            >
+                              校准份额
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => deleteTransaction(tx.id)}
+                            className="p-1 text-[#B0B0AA] hover:text-[#EF5B5B]"
+                            title="移除"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
-                  {tx.status === 'pending' ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const navBase = holding.latestNav > 0 ? holding.latestNav : tx.nav;
-                        const estShares = navBase > 0 ? (tx.amount / (1 + tx.feeRate)) / navBase : 0;
-                        const input = window.prompt(
-                          `核对确认「${tx.fundName}」\n买入 ¥${tx.amount.toFixed(2)}，留空按官方净值 ${navBase.toFixed(4)} 外扣法自动算份额；或直接输入支付宝实得份额：`,
-                          estShares > 0 ? estShares.toFixed(4) : ''
-                        );
-                        if (input === null) return;
-                        const parsedShares = parseFloat(input.trim());
-                        confirmPendingTransaction(
-                          tx.id,
-                          navBase,
-                          Number.isFinite(parsedShares) && parsedShares > 0 ? parsedShares : undefined
-                        );
-                      }}
-                      className="px-2.5 h-7 rounded-full bg-[#C7E96E] text-[#1D3B0A] text-[10px] font-bold flex items-center gap-1 shrink-0"
-                      title="核对确认份额"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      确认
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => deleteTransaction(tx.id)}
-                      className="p-1 text-[#B0B0AA] hover:text-[#EF5B5B]"
-                      title="移除"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+
+                  {tx.status === 'pending' && tx.needsReview && (
+                    <div className="flex items-center gap-1.5 pt-1 border-t border-black/[0.05]">
+                      {nextValidNav && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            resolveNeedsReviewOrder(tx.id, nextValidNav.nav, nextValidNav.date)
+                          }
+                          className="flex-1 py-1.5 rounded-full bg-[#111111] text-[#C7E96E] text-[10px] font-bold"
+                        >
+                          按次一有效净值确认 ({nextValidNav.date.slice(5)} · {nextValidNav.nav.toFixed(4)})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const navBase = nextValidNav?.nav || holding.latestNav || tx.nav || 1;
+                          const input = window.prompt(
+                            `手动输入「${tx.fundName}」实得份额（买入 ¥${tx.amount.toFixed(2)}）：`,
+                            ((tx.amount / (1 + tx.feeRate)) / navBase).toFixed(4)
+                          );
+                          if (input === null) return;
+                          const parsedShares = parseFloat(input.trim());
+                          if (Number.isFinite(parsedShares) && parsedShares > 0) {
+                            confirmPendingTransaction(tx.id, navBase, parsedShares);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-full bg-white text-[#111111] text-[10px] font-bold border border-black/10"
+                      >
+                        手动填份额
+                      </button>
+                    </div>
                   )}
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

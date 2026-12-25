@@ -23,7 +23,7 @@ import {
 import { BottomDrawer } from '../common/Modal';
 import { FundPicker } from '../common/FundPicker';
 import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl';
-import { SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
+import { ObsidianToggle, SPRING_TACTILE, SwipeConfirmSlider, TactileStepper } from '../common/TactileUI';
 import { useFundStore } from '../../store/useFundStore';
 import { FUND_PRESETS } from '../../utils/fundCatalog';
 import { calculateBuyOrder, calculateSellOrder, formatDateISO } from '../../utils/finance';
@@ -85,6 +85,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
   const [nav, setNav] = useState('');
   const [feeRatePct, setFeeRatePct] = useState('0.12');
   const [isPending, setIsPending] = useState(true);
+  const [autoConfirm, setAutoConfirm] = useState(true);
   const [date, setDate] = useState(formatDateISO(new Date()));
 
   // Auto-DCA creator state
@@ -363,6 +364,7 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
       expectedConfirmDate: schedule.expectedConfirmDate,
       type: 'buy',
       status: isPending ? 'pending' : 'confirmed',
+      autoConfirm: isPending ? autoConfirm : undefined,
       source: 'manual',
       note: isPending
         ? `手动加仓待确认（${schedule.afterCutoff ? '15:00后顺延' : '当日15:00前'}，净值日 ${schedule.targetNavDate.slice(5)}，预计 ${schedule.expectedConfirmDate.slice(5)} 确认）`
@@ -746,6 +748,73 @@ export const QuickActionSheet: React.FC<QuickActionSheetProps> = ({
               { value: 'confirmed', label: '✓ 已确认持仓' },
             ]}
           />
+
+          {isPending && (
+            <div className="space-y-2">
+              <div className="rounded-[18px] bg-[#F4F4F2] px-3.5 py-2 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-[#111111]">净值公布后自动确认</div>
+                  <div className="text-[10px] text-[#8A8A86]">
+                    拉取到 {schedule.targetNavDate.slice(5)} 官方 DWJZ 时自动按外扣法转正
+                  </div>
+                </div>
+                <ObsidianToggle
+                  checked={autoConfirm}
+                  onChange={() => setAutoConfirm((v) => !v)}
+                  ariaLabel="净值公布后自动确认"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  {
+                    label: '今日15:00前',
+                    active:
+                      orderTime.slice(0, 10) === formatDateISO(new Date()) &&
+                      Number(orderTime.slice(11, 13)) < 15,
+                    apply: () => {
+                      const d = formatDateISO(new Date());
+                      setOrderTime(`${d}T14:30`);
+                      setDate(d);
+                    },
+                  },
+                  {
+                    label: '今日15:00后',
+                    active:
+                      orderTime.slice(0, 10) === formatDateISO(new Date()) &&
+                      Number(orderTime.slice(11, 13)) >= 15,
+                    apply: () => {
+                      const d = formatDateISO(new Date());
+                      setOrderTime(`${d}T15:30`);
+                      setDate(d);
+                    },
+                  },
+                  {
+                    label: '昨日15:00前',
+                    active: orderTime.slice(0, 10) !== formatDateISO(new Date()),
+                    apply: () => {
+                      const dt = new Date();
+                      dt.setDate(dt.getDate() - 1);
+                      const d = formatDateISO(dt);
+                      setOrderTime(`${d}T14:30`);
+                      setDate(d);
+                    },
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={preset.apply}
+                    className={`py-1.5 rounded-full text-[10.5px] font-bold transition-colors ${
+                      preset.active ? 'bg-[#111111] text-[#C7E96E]' : 'bg-[#F4F4F2] text-[#8A8A86]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-2">
             <label className="rounded-[18px] bg-[#F4F4F2] px-3 py-2 block">

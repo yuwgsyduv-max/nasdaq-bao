@@ -35,6 +35,7 @@ export interface OfficialNavResult {
   navSource?: 'lsjz' | 'pingzhongdata';
   durationMs?: number;
   retries?: number;
+  navHistory?: Array<{ date: string; nav: number }>;
   log: MarketDebugLog;
 }
 
@@ -1315,6 +1316,7 @@ export function parsePingzhongdataNetWorthTrend(jsText: string): {
   navDate: string;
   dailyChangePct: number;
   reportedGrowthPct?: number;
+  navHistory: Array<{ date: string; nav: number }>;
 } {
   const m = jsText.match(/var\s+Data_netWorthTrend\s*=\s*(\[[\s\S]*?\])\s*;/);
   if (!m || !m[1]) {
@@ -1349,12 +1351,22 @@ export function parsePingzhongdataNetWorthTrend(jsText: string): {
         ? reportedGrowthPct
         : 0;
 
+  const navHistory: Array<{ date: string; nav: number }> = [];
+  for (const pt of arr.slice(-15)) {
+    const d = pt?.x && Number.isFinite(pt.x) ? formatBeijingDateFromMs(pt.x) : '';
+    const v = Number(pt?.y);
+    if (d && Number.isFinite(v) && v > 0) {
+      navHistory.push({ date: d, nav: roundTo(v, 4) });
+    }
+  }
+
   return {
     unitNav: roundTo(unitNav, 4),
     prevUnitNav: Number.isFinite(prevUnitNav) && prevUnitNav > 0 ? roundTo(prevUnitNav, 4) : roundTo(unitNav, 4),
     navDate,
     dailyChangePct,
     reportedGrowthPct,
+    navHistory,
   };
 }
 
@@ -1410,6 +1422,7 @@ async function fetchOfficialNavFromPingzhongdata(
     navSource: 'pingzhongdata',
     durationMs,
     retries: lsjzRetries,
+    navHistory: parsed.navHistory,
     log,
   };
 }
@@ -1487,6 +1500,16 @@ export async function fetchOfficialFundNav(fundCode: string): Promise<OfficialNa
       };
       logDebug(log);
 
+      const navHistory: Array<{ date: string; nav: number }> = [];
+      for (const row of list) {
+        const d = String(row.FSRQ || '').trim();
+        const v = parseFloat(String(row.DWJZ || ''));
+        if (d && Number.isFinite(v) && v > 0) {
+          navHistory.push({ date: d, nav: roundTo(v, 4) });
+        }
+      }
+      navHistory.sort((a, b) => a.date.localeCompare(b.date));
+
       return {
         fundCode,
         unitNav: roundTo(unitNav, 4),
@@ -1497,6 +1520,7 @@ export async function fetchOfficialFundNav(fundCode: string): Promise<OfficialNa
         navSource: 'lsjz',
         durationMs,
         retries: attempt,
+        navHistory,
         log,
       };
     } catch (err) {

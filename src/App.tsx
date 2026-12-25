@@ -45,6 +45,7 @@ export default function App() {
   useEffect(() => {
     let lastTrigger = Date.now();
     useFundStore.getState().runAutoDcaPlans(undefined, { skipNavSync: true });
+    useFundStore.getState().settlePendingBuyOrders({ silent: false });
     void useFundStore.getState().refreshValuation();
 
     const triggerSilentRefresh = (minGapMs: number) => {
@@ -53,6 +54,7 @@ export default function App() {
       if (now - lastTrigger < minGapMs) return;
       lastTrigger = now;
       useFundStore.getState().runAutoDcaPlans(undefined, { skipNavSync: true });
+      useFundStore.getState().settlePendingBuyOrders({ silent: true });
       void useFundStore.getState().refreshValuation({ silent: true });
     };
 

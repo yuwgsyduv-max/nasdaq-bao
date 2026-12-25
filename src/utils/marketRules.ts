@@ -1,5 +1,6 @@
 import type { CoreIndexQuote, MarketTabFilter, MarketType } from '../types';
 import { formatDateISO } from './finance';
+import { isChinaTradingDay } from './autoDca';
 
 export interface MarketMeta {
   type: MarketType;
@@ -165,18 +166,22 @@ export function addTradingDays(dateStr: string, lagDays: number): string {
   if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return dateStr;
   const cursor = new Date(parts[0], parts[1] - 1, parts[2]);
   if (lagDays <= 0) {
-    // Roll weekend trade dates to next Monday
-    while (cursor.getDay() === 0 || cursor.getDay() === 6) {
+    // Roll weekend / holiday trade dates to next valid China trading day
+    let guard = 0;
+    while (!isChinaTradingDay(formatDateISO(cursor)) && guard < 30) {
       cursor.setDate(cursor.getDate() + 1);
+      guard += 1;
     }
     return formatDateISO(cursor);
   }
   let added = 0;
-  while (added < lagDays) {
+  let guard = 0;
+  while (added < lagDays && guard < 60) {
     cursor.setDate(cursor.getDate() + 1);
-    if (cursor.getDay() !== 0 && cursor.getDay() !== 6) {
+    if (isChinaTradingDay(formatDateISO(cursor))) {
       added += 1;
     }
+    guard += 1;
   }
   return formatDateISO(cursor);
 }
