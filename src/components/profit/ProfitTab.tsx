@@ -65,12 +65,20 @@ export const ProfitTab: React.FC = () => {
     [holdings, backfillProfitCalendar]
   );
 
+  const autoBackfilledKeyRef = React.useRef<string>('');
+
   React.useEffect(() => {
     if (holdings.length === 0 || backfilling) return;
     const latestRec = dailyHistory[dailyHistory.length - 1];
     const coveredCount = latestRec?.breakdowns?.length ?? 0;
-    const activeHoldingsCount = holdings.filter((h) => h.shares > 0.0001).length;
-    if (dailyHistory.length === 0 || (activeHoldingsCount > 0 && coveredCount < activeHoldingsCount)) {
+    const activeHoldings = holdings.filter((h) => h.shares > 0.0001);
+    const activeHoldingsCount = activeHoldings.length;
+    const key = `${calendarDateMode}:${activeHoldings.map((h) => h.fundCode).sort().join(',')}`;
+    if (
+      autoBackfilledKeyRef.current !== key &&
+      (dailyHistory.length === 0 || (activeHoldingsCount > 0 && coveredCount < activeHoldingsCount))
+    ) {
+      autoBackfilledKeyRef.current = key;
       runBackfill(calendarDateMode);
     }
   }, [holdings, dailyHistory, backfilling, calendarDateMode, runBackfill]);

@@ -11,6 +11,7 @@ import {
   buildDailyProfitCalendar,
   calculateBreakEvenGain,
   calculateModifiedDietz,
+  calculateSellOrder,
   calculateTopUpProjection,
   computeHoldingMetrics,
 } from '../finance';
@@ -258,4 +259,10 @@ const metrics = computeHoldingMetrics(baseHoldings[0], emptyMarket, baseTxs, 'of
 // baseHoldings[0].shares = 110, but 10 shares were confirmed with targetNavDate = '2026-12-24' === holding.navDate!
 // So profitEligibleShares = 100, todayProfit = 100 * (1.2 - 1.1) = 10.0
 assert.ok(Math.abs(metrics.todayProfit - 10.0) < 1e-6, `Expected 10.0, got ${metrics.todayProfit}`);
-console.log('MODULE 4 PASS: Outer-fee topUp, ModifiedDietz/BreakEven guards & official dailyProfit exclusion');
+
+// 4.4 Full liquidation < 0.0001 shares zeros out remainingShares & remainingCostBasis
+const liq = calculateSellOrder(100.00005, 120, 100, 1.5, 0.005);
+assert.equal(liq.remainingShares, 0);
+assert.equal(liq.remainingCostBasis, 0);
+assert.equal(liq.newAvgCost, 0);
+console.log('MODULE 4 PASS: Outer-fee topUp, ModifiedDietz/BreakEven guards, liquidation zeroing & official dailyProfit exclusion');
