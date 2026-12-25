@@ -137,7 +137,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   // Featured index for the ArcGauge drawdown thermometer
   const featuredIndex = useMemo(() => {
-    const all = (market.indices || []).filter((i) => i.source === 'eastmoney' && i.price > 0 && !i.error && !i.mappingMismatch);
+    const all = (market.indices || []).filter((i) => i.source !== 'unavailable' && i.price > 0 && !i.error && !i.mappingMismatch);
     if (all.length === 0) return undefined;
     if (activeMarket === 'a_share') return all.find((i) => i.id === 'csi300') || all.find((i) => i.id === 'sse') || all[0];
     if (activeMarket === 'hk') return all.find((i) => i.id === 'hstech') || all.find((i) => i.id === 'hsi') || all[0];
@@ -418,8 +418,8 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
             <div className="grid grid-cols-2 gap-2">
               {visibleIndices.map((idx) => {
                 const isFailed = idx.source === 'unavailable' || Boolean(idx.error) || Boolean(idx.mappingMismatch);
-                const hasCachedQuote = idx.source === 'eastmoney' && idx.price > 0 && !idx.mappingMismatch;
-                const isEastmoneyOk = idx.source === 'eastmoney' && !isFailed;
+                const hasCachedQuote = idx.source !== 'unavailable' && idx.price > 0 && !idx.mappingMismatch;
+                const isLiveOk = idx.source !== 'unavailable' && !isFailed;
 
                 if (isFailed && !hasCachedQuote) {
                   return (
@@ -449,7 +449,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                       </div>
 
                       <div className="text-[10px] font-semibold text-[#9E2A2B] leading-snug line-clamp-2">
-                        {idx.error || '东财行情拉取失败'}
+                        {idx.error || '行情拉取失败'}
                       </div>
 
                       <div className="flex items-center justify-between pt-1 border-t border-[#EF5B5B]/15">
@@ -487,7 +487,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                         <span className="text-[12.5px] font-bold text-[#111111] leading-tight whitespace-nowrap">
                           {idx.name}
                         </span>
-                        {isEastmoneyOk ? (
+                        {isLiveOk ? (
                           <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-semibold">
                             {SOURCE_LABEL[idx.source]}
                           </span>
@@ -501,7 +501,7 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                             }}
                             className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold"
                           >
-                            超时·重试
+                            缓存·重试
                           </span>
                         ) : (
                           <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">

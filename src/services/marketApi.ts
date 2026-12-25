@@ -162,7 +162,7 @@ async function httpGetText(
 }
 
 function getEndpointUrl(
-  kind: 'em-push2' | 'em-push2his' | 'em-fund' | 'em-cdn' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline',
+  kind: 'em-push2' | 'em-push2delay' | 'em-push2his' | 'em-fund' | 'em-cdn' | 'em-search' | 'sina' | 'sina-kline' | 'sina-fx-kline' | 'qq-kline' | 'qq-qt',
   path: string,
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
@@ -176,6 +176,16 @@ function getEndpointUrl(
       : proxyBaseUrl
         ? proxyBaseUrl.replace(/\/$/, '')
         : '/api/em-push2';
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://quote.eastmoney.com/',
+        ...emNativeHeaders,
+      },
+    };
+  }
+  if (kind === 'em-push2delay') {
+    const base = native ? 'https://push2delay.eastmoney.com' : '/api/em-push2delay';
     return {
       url: `${base}${path}`,
       headers: {
@@ -226,6 +236,10 @@ function getEndpointUrl(
   }
   if (kind === 'qq-kline') {
     const base = native ? 'https://web.ifzq.gtimg.cn' : '/api/qq-kline';
+    return { url: `${base}${path}`, headers: { Referer: 'https://gu.qq.com/' } };
+  }
+  if (kind === 'qq-qt') {
+    const base = native ? 'https://qt.gtimg.cn' : '/api/qq-qt';
     return { url: `${base}${path}`, headers: { Referer: 'https://gu.qq.com/' } };
   }
   if (kind === 'sina') {
@@ -723,10 +737,29 @@ function pickValidUnixTs(...candidates: Array<unknown>): number {
 async function fetchEastmoneyStockSnapshot(
   def: EastmoneyTargetDef,
   ts: number,
-  proxyBaseUrl?: string
+  proxyBaseUrl?: string,
+  endpointKind: 'em-push2delay' | 'em-push2' = 'em-push2'
 ): Promise<{ quote: CoreIndexQuote; rawTs: number; log: MarketDebugLog }> {
+  const host = endpointKind === 'em-push2delay' ? 'push2delay.eastmoney.com' : 'push2.eastmoney.com';
+  if (isEastmoneyDomainTripped(host)) {
+    const reason = `${host} 已触发熔断，跳过单只补拉`;
+    return {
+      quote: buildUnavailableQuote(def, reason),
+      rawTs: 0,
+      log: {
+        id: `em-${def.id}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `东财补拉 ${def.name} (${host})`,
+        url: host,
+        status: 'TRIPPED',
+        rawPreview: reason,
+        parsedSummary: reason,
+        ok: false,
+      },
+    };
+  }
   const ep = getEndpointUrl(
-    'em-push2',
+    endpointKind,
     `/api/qt/stock/get?ut=${EM_UT_TOKEN}&invt=2&fltt=2&fields=${EM_SNAPSHOT_FIELDS}&secid=${encodeURIComponent(def.secid)}&_=${ts}`,
     proxyBaseUrl
   );
@@ -1098,6 +1131,354 @@ async function runBatched<T, R>(
   return results;
 }
 
+// --- Eastmoney Same-Domain Circuit Breaker ---
+const EM_CIRCUIT_COOLDOWN_MS = 60_000;
+const emDomainCircuitMap = new Map<string, { consecutiveFailures: number; trippedUntilMs: number }>();
+
+export function shouldTripEastmoneyError(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes('unexpected end of stream') ||
+    lower.includes('eofexception') ||
+    lower.includes('stream')
+  );
+}
+
+export function isEastmoneyDomainTripped(host: string, nowMs = Date.now()): boolean {
+  const st = emDomainCircuitMap.get(host);
+  if (!st) return false;
+  if (st.trippedUntilMs > nowMs) return true;
+  if (st.trippedUntilMs > 0) {
+    emDomainCircuitMap.set(host, { consecutiveFailures: 0, trippedUntilMs: 0 });
+  }
+  return false;
+}
+
+export function recordEastmoneyDomainFailure(host: string, errMsg: string, nowMs = Date.now()): boolean {
+  const prev = emDomainCircuitMap.get(host) || { consecutiveFailures: 0, trippedUntilMs: 0 };
+  const nextFailures = prev.consecutiveFailures + 1;
+  const shouldTrip = shouldTripEastmoneyError(errMsg) || nextFailures >= 2;
+  emDomainCircuitMap.set(host, {
+    consecutiveFailures: nextFailures,
+    trippedUntilMs: shouldTrip ? nowMs + EM_CIRCUIT_COOLDOWN_MS : prev.trippedUntilMs,
+  });
+  return shouldTrip;
+}
+
+export function resetEastmoneyDomainCircuit(host?: string): void {
+  if (host) {
+    emDomainCircuitMap.delete(host);
+  } else {
+    emDomainCircuitMap.clear();
+  }
+}
+
+// --- Persistent Market Quote Cache (localStorage) ---
+const MARKET_CACHE_STORAGE_KEY = 'nasdaq_fund_market_cache_v1';
+
+export function loadCachedMarketQuotes(): Map<CoreIndexId, CoreIndexQuote> {
+  const map = new Map<CoreIndexId, CoreIndexQuote>();
+  try {
+    if (typeof localStorage === 'undefined') return map;
+    const raw = localStorage.getItem(MARKET_CACHE_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as Record<string, CoreIndexQuote>;
+    if (!parsed || typeof parsed !== 'object') return map;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && v.id && v.source !== 'unavailable' && Number.isFinite(v.price) && v.price > 0) {
+        map.set(k as CoreIndexId, v);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return map;
+}
+
+export function saveCachedMarketQuotes(quotes: CoreIndexQuote[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const existing = loadCachedMarketQuotes();
+    for (const q of quotes) {
+      if (q && q.source !== 'unavailable' && Number.isFinite(q.price) && q.price > 0 && !q.error && !q.mappingMismatch) {
+        existing.set(q.id, q);
+      }
+    }
+    const obj: Record<string, CoreIndexQuote> = {};
+    for (const [k, v] of existing.entries()) {
+      obj[k] = v;
+    }
+    localStorage.setItem(MARKET_CACHE_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// --- Tencent Finance Primary Snapshot (8 Core Indices) ---
+export const TENCENT_INDEX_CODE_MAP: Partial<Record<CoreIndexId, string>> = {
+  ndx: 'usNDX',
+  spx: 'usINX',
+  sse: 'sh000001',
+  csi300: 'sh000300',
+  chinext: 'sz399006',
+  star50: 'sh000688',
+  hsi: 'hkHSI',
+  hstech: 'hkHSTECH',
+};
+
+function parseUsEasternToUnixSec(dateTimeStr: string): number {
+  const m = dateTimeStr.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/);
+  if (!m) return 0;
+  const [, y, mo, d, hh, mm, ss] = m;
+  const utcGuessMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm), Number(ss));
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(new Date(utcGuessMs)).map((p) => [p.type, p.value]));
+    const nyHr = parts.hour === '24' ? '00' : parts.hour;
+    const nyAtGuessMs = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(nyHr),
+      Number(parts.minute),
+      Number(parts.second)
+    );
+    const offsetMs = nyAtGuessMs - utcGuessMs;
+    return Math.floor((utcGuessMs - offsetMs) / 1000);
+  } catch {
+    // Fallback EST UTC-5
+    return Math.floor((utcGuessMs + 5 * 3600 * 1000) / 1000);
+  }
+}
+
+function parseAsiaShanghaiToUnixSec(raw: string): number {
+  // Format A-share: YYYYMMDDHHmmss
+  let m = raw.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  if (m) {
+    const [, y, mo, d, hh, mm, ss] = m;
+    const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh) - 8, Number(mm), Number(ss));
+    return Math.floor(utcMs / 1000);
+  }
+  // Format HK: YYYY/MM/DD HH:mm:ss or YYYY-MM-DD HH:mm:ss
+  m = raw.match(/^(\d{4})[/-](\d{2})[/-](\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/);
+  if (m) {
+    const [, y, mo, d, hh, mm, ss] = m;
+    const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh) - 8, Number(mm), Number(ss));
+    return Math.floor(utcMs / 1000);
+  }
+  return 0;
+}
+
+export function parseTencentBatchSnapshot(
+  rawText: string,
+  defs: EastmoneyTargetDef[]
+): { quotes: Map<CoreIndexId, CoreIndexQuote>; timestamps: Map<CoreIndexId, number>; rowCount: number } {
+  const quotes = new Map<CoreIndexId, CoreIndexQuote>();
+  const timestamps = new Map<CoreIndexId, number>();
+  let rowCount = 0;
+
+  const codeToDef = new Map<string, EastmoneyTargetDef>();
+  for (const def of defs) {
+    const qqCode = TENCENT_INDEX_CODE_MAP[def.id];
+    if (qqCode) codeToDef.set(qqCode, def);
+  }
+
+  const regex = /v_([a-zA-Z0-9_]+)="([^"]*)";/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(rawText)) !== null) {
+    const qqCode = match[1];
+    const body = match[2];
+    rowCount += 1;
+    const def = codeToDef.get(qqCode);
+    if (!def || !body) continue;
+
+    const parts = body.split('~');
+    const officialName = String(parts[1] || def.name).trim();
+    const rawPrice = Number(parts[3]);
+    const prevClose = Number(parts[4]);
+    if (!Number.isFinite(prevClose) || prevClose <= 0) continue;
+
+    const isPreMarketZero = !Number.isFinite(rawPrice) || rawPrice <= 0;
+    const price = isPreMarketZero ? prevClose : rawPrice;
+    const changePct = isPreMarketZero ? 0 : verifiedChangePct(price, prevClose);
+
+    const rawTimeStr = String(parts[30] || '').trim();
+    const rawTs =
+      def.kind === 'us'
+        ? parseUsEasternToUnixSec(rawTimeStr)
+        : parseAsiaShanghaiToUnixSec(rawTimeStr);
+
+    const bjt = formatBeijingFromF124(rawTs);
+    if (bjt.valid && rawTs > 0) {
+      timestamps.set(def.id, rawTs);
+    }
+    const session = isPreMarketZero
+      ? { isTrading: false, statusLabel: '未开盘' }
+      : bjt.valid
+        ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+        : { isTrading: false, statusLabel: '时间缺失' };
+
+    quotes.set(def.id, {
+      id: def.id,
+      symbol: def.symbol,
+      name: def.name,
+      marketType: def.marketType,
+      price,
+      prevClose,
+      open: parsePositiveFloat(parts[5]),
+      high: parsePositiveFloat(parts[33]),
+      low: parsePositiveFloat(parts[34]),
+      allTimeHigh: 0,
+      changePct,
+      quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
+      quoteDate: bjt.date,
+      statusLabel: session.statusLabel,
+      isTrading: session.isTrading,
+      source: 'tencent',
+      secid: def.secid,
+      officialName,
+      unit: def.unit,
+      tag: def.tag,
+    });
+  }
+
+  return { quotes, timestamps, rowCount };
+}
+
+async function tryEastmoneyBatchOnNode(
+  endpointKind: 'em-push2delay' | 'em-push2',
+  targetDefs: EastmoneyTargetDef[],
+  ts: number,
+  proxyBaseUrl: string | undefined,
+  quoteMap: Map<CoreIndexId, CoreIndexQuote>,
+  tsMap: Map<CoreIndexId, number>,
+  debugLogs: MarketDebugLog[]
+): Promise<{ mismatchCount: number; batchSucceeded: boolean }> {
+  const host = endpointKind === 'em-push2delay' ? 'push2delay.eastmoney.com' : 'push2.eastmoney.com';
+  const nodeLabel = endpointKind === 'em-push2delay' ? '东财备用节点 push2delay' : '东财主节点 push2';
+  let mismatchCount = 0;
+
+  if (targetDefs.length === 0) return { mismatchCount: 0, batchSucceeded: true };
+  if (isEastmoneyDomainTripped(host)) {
+    const log: MarketDebugLog = {
+      id: `em-trip-${endpointKind}-${ts}`,
+      timestamp: formatShortTime(),
+      source: `${nodeLabel} (熔断保护)`,
+      url: host,
+      status: 'TRIPPED',
+      rawPreview: `${host} 处于熔断冷却期`,
+      parsedSummary: `已熔断跳过请求，保护 IP 不被风控`,
+      ok: false,
+    };
+    debugLogs.push(log);
+    logDebug(log);
+    return { mismatchCount: 0, batchSucceeded: false };
+  }
+
+  const secidsParam = targetDefs.map((d) => d.secid).join(',');
+  const batchEp = getEndpointUrl(
+    endpointKind,
+    `/api/qt/ulist.np/get?ut=${EM_UT_TOKEN}&fltt=2&invt=2&fields=${EM_BATCH_FIELDS}&secids=${secidsParam}&_=${ts}`,
+    proxyBaseUrl
+  );
+
+  let batchSucceeded = false;
+  try {
+    const { res, attempts } = await httpGetTextWithRetry(
+      batchEp.url,
+      { headers: batchEp.headers, timeoutMs: 7000 },
+      1,
+      [300]
+    );
+    if (res.ok) {
+      resetEastmoneyDomainCircuit(host);
+      batchSucceeded = true;
+      const parsed = parseEastmoneyBatchSnapshot(res.text, targetDefs);
+      for (const [id, q] of parsed.quotes.entries()) {
+        if (!quoteMap.has(id)) quoteMap.set(id, q);
+      }
+      for (const [id, t] of parsed.timestamps.entries()) {
+        if (!tsMap.has(id)) tsMap.set(id, t);
+      }
+      mismatchCount += parsed.mismatchCount;
+      const okCount = Array.from(parsed.quotes.values()).filter((q) => q.source === 'eastmoney').length;
+      const log: MarketDebugLog = {
+        id: `em-batch-${endpointKind}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `${nodeLabel} ulist.np/get (尝试${attempts}次·${transportTag()})`,
+        url: batchEp.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 260),
+        parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${targetDefs.length}`,
+        ok: okCount > 0,
+      };
+      debugLogs.push(log);
+      logDebug(log);
+    } else {
+      const tripped = recordEastmoneyDomainFailure(host, `HTTP ${res.status}`);
+      const log: MarketDebugLog = {
+        id: `em-batch-${endpointKind}-${ts}`,
+        timestamp: formatShortTime(),
+        source: `${nodeLabel} ulist.np/get (尝试${attempts}次·${transportTag()})`,
+        url: batchEp.url,
+        status: res.status,
+        rawPreview: res.text.slice(0, 220),
+        parsedSummary: `返回 HTTP ${res.status}${tripped ? '，已触发同域名熔断' : ''}`,
+        ok: false,
+      };
+      debugLogs.push(log);
+      logDebug(log);
+    }
+  } catch (err) {
+    const reason = describeError(err);
+    const tripped = recordEastmoneyDomainFailure(host, reason);
+    const log: MarketDebugLog = {
+      id: `em-batch-${endpointKind}-${ts}`,
+      timestamp: formatShortTime(),
+      source: `${nodeLabel} ulist.np/get (${transportTag()})`,
+      url: batchEp.url,
+      status: 'ERR',
+      rawPreview: reason,
+      parsedSummary: `请求异常（${reason}）${tripped ? '，已触发同域名熔断，禁止继续单只连发' : ''}`,
+      ok: false,
+    };
+    debugLogs.push(log);
+    logDebug(log);
+  }
+
+  // Only do low-concurrency stock/get for targets omitted by batch IF batch succeeded and domain is NOT tripped
+  if (batchSucceeded && !isEastmoneyDomainTripped(host)) {
+    const stillMissing = targetDefs.filter((d) => !quoteMap.has(d.id));
+    if (stillMissing.length > 0) {
+      const fallbackResults = await runBatched(stillMissing, 2, 160, (def) =>
+        fetchEastmoneyStockSnapshot(def, ts, proxyBaseUrl, endpointKind)
+      );
+      for (const { quote, rawTs, log } of fallbackResults) {
+        debugLogs.push(log);
+        logDebug(log);
+        if (quote.source === 'eastmoney' && !quote.error) {
+          quoteMap.set(quote.id, quote);
+          if (rawTs > 0) tsMap.set(quote.id, rawTs);
+        } else if (quote.error) {
+          recordEastmoneyDomainFailure(host, quote.error);
+        }
+        if (quote.mappingMismatch) mismatchCount += 1;
+      }
+    }
+  }
+
+  return { mismatchCount, batchSucceeded };
+}
+
 export class MarketFetchError extends Error {
   debugLogs: MarketDebugLog[];
   constructor(message: string, debugLogs: MarketDebugLog[]) {
@@ -1108,13 +1489,11 @@ export class MarketFetchError extends Error {
 }
 
 /**
- * Strictly unified Eastmoney-only market snapshot fetcher:
- * 1. PRIMARY: Single batched `push2.eastmoney.com/api/qt/ulist.np/get` request (`Connection: close`, 2x retry @ 400ms)
- *    to eliminate `unexpected end of stream` caused by concurrent `stock/get` connections.
- * 2. FALLBACK: Low-concurrency (`2`) `stock/get` ONLY for any individual target omitted by `ulist.np/get`,
- *    reading `f124 ?? f86` for Beijing timestamps.
- * 3. Top `lastUpdated` = latest valid Beijing timestamp across all succeeded quotes.
- * 4. Dynamic 500-day K-line highs via `push2his.eastmoney.com` using the exact same `secid` (e.g. `100.NDX100`).
+ * Hybrid Market Snapshot Fetcher (Module 1):
+ * 1. PRIMARY (8 Core Indices): Tencent Finance `https://qt.gtimg.cn/q=usNDX,usINX,sh000001,sh000300,sz399006,sh000688,hkHSI,hkHSTECH`
+ * 2. FX & GOLD (+ any Tencent misses): Eastmoney backup node `push2delay.eastmoney.com` first, then `push2.eastmoney.com`,
+ *    with strict per-domain circuit breaker (`Connection: close`, trips immediately on `unexpected end of stream` or 2 consecutive failures).
+ * 3. PERSISTENT CACHE: Saves all valid quotes to `localStorage`; on refresh failure, preserves cached quotes with `error` (yellow `缓存·重试` badge).
  */
 export async function fetchLatestMarketSnapshot(
   current: MarketSnapshot,
@@ -1126,48 +1505,44 @@ export async function fetchLatestMarketSnapshot(
   const tsMap = new Map<CoreIndexId, number>();
   let mismatchCount = 0;
 
-  // --- 1. PRIMARY: Single batched ulist.np/get request ---
-  const secidsParam = EM_TARGET_DEFS.map((d) => d.secid).join(',');
-  const batchEp = getEndpointUrl(
-    'em-push2',
-    `/api/qt/ulist.np/get?fltt=2&invt=2&fields=${EM_BATCH_FIELDS}&secids=${secidsParam}&_=${ts}`,
-    config?.proxyBaseUrl
-  );
+  // --- 1. PRIMARY: Tencent Finance Batch for 8 Core Indices ---
+  const tencentDefs = EM_TARGET_DEFS.filter((d) => Boolean(TENCENT_INDEX_CODE_MAP[d.id]));
+  const qqCodes = tencentDefs.map((d) => TENCENT_INDEX_CODE_MAP[d.id]).join(',');
+  const qqEp = getEndpointUrl('qq-qt', `/q=${qqCodes}&_=${ts}`, config?.proxyBaseUrl);
 
   try {
     const { res, attempts } = await httpGetTextWithRetry(
-      batchEp.url,
-      { headers: batchEp.headers, timeoutMs: 7000 },
-      2,
-      [250, 600]
+      qqEp.url,
+      { headers: qqEp.headers, timeoutMs: 7000, encoding: 'gbk' },
+      1,
+      [300]
     );
     if (res.ok) {
-      const parsed = parseEastmoneyBatchSnapshot(res.text, EM_TARGET_DEFS);
+      const parsed = parseTencentBatchSnapshot(res.text, tencentDefs);
       for (const [id, q] of parsed.quotes.entries()) quoteMap.set(id, q);
       for (const [id, t] of parsed.timestamps.entries()) tsMap.set(id, t);
-      mismatchCount += parsed.mismatchCount;
-      const okCount = Array.from(parsed.quotes.values()).filter((q) => q.source === 'eastmoney').length;
+      const okCount = parsed.quotes.size;
       const log: MarketDebugLog = {
-        id: `em-batch-${ts}`,
+        id: `qq-batch-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财批量 ulist.np/get (尝试${attempts}次·${transportTag()})`,
-        url: batchEp.url,
+        source: `腾讯主源 qt.gtimg.cn (尝试${attempts}次·${transportTag()})`,
+        url: qqEp.url,
         status: res.status,
-        rawPreview: res.text.slice(0, 260),
-        parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${EM_TARGET_DEFS.length}，映射异常 ${parsed.mismatchCount}`,
+        rawPreview: res.text.slice(0, 220),
+        parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${tencentDefs.length}`,
         ok: okCount > 0,
       };
       debugLogs.push(log);
       logDebug(log);
     } else {
       const log: MarketDebugLog = {
-        id: `em-batch-${ts}`,
+        id: `qq-batch-${ts}`,
         timestamp: formatShortTime(),
-        source: `东财批量 ulist.np/get (尝试${attempts}次·${transportTag()})`,
-        url: batchEp.url,
+        source: `腾讯主源 qt.gtimg.cn (${transportTag()})`,
+        url: qqEp.url,
         status: res.status,
-        rawPreview: res.text.slice(0, 260),
-        parsedSummary: `批量接口返回 HTTP ${res.status}，将低并发降级补拉`,
+        rawPreview: res.text.slice(0, 200),
+        parsedSummary: `腾讯接口返回 HTTP ${res.status}，将尝试东财备用节点`,
         ok: false,
       };
       debugLogs.push(log);
@@ -1176,46 +1551,65 @@ export async function fetchLatestMarketSnapshot(
   } catch (err) {
     const reason = describeError(err);
     const log: MarketDebugLog = {
-      id: `em-batch-${ts}`,
+      id: `qq-batch-${ts}`,
       timestamp: formatShortTime(),
-      source: `东财批量 ulist.np/get (${transportTag()})`,
-      url: batchEp.url,
+      source: `腾讯主源 qt.gtimg.cn (${transportTag()})`,
+      url: qqEp.url,
       status: 'ERR',
       rawPreview: reason,
-      parsedSummary: `批量接口异常（${reason}），将低并发降级补拉`,
+      parsedSummary: `腾讯主源异常（${reason}），将尝试东财备用节点`,
       ok: false,
     };
     debugLogs.push(log);
     logDebug(log);
   }
 
-  // --- 2. FALLBACK: Low-concurrency (2) stock/get ONLY for targets missing from batch response ---
-  const missingDefs = EM_TARGET_DEFS.filter((def) => !quoteMap.has(def.id));
-  if (missingDefs.length > 0) {
-    const fallbackResults = await runBatched(missingDefs, 2, 160, (def) =>
-      fetchEastmoneyStockSnapshot(def, ts, config?.proxyBaseUrl)
+  // --- 2. FX & GOLD (+ any Tencent misses): Eastmoney push2delay -> push2 with circuit breaker ---
+  const remainingForEm1 = EM_TARGET_DEFS.filter((d) => !quoteMap.has(d.id));
+  if (remainingForEm1.length > 0) {
+    const r1 = await tryEastmoneyBatchOnNode(
+      'em-push2delay',
+      remainingForEm1,
+      ts,
+      config?.proxyBaseUrl,
+      quoteMap,
+      tsMap,
+      debugLogs
     );
-    for (const { quote, rawTs, log } of fallbackResults) {
-      debugLogs.push(log);
-      logDebug(log);
-      quoteMap.set(quote.id, quote);
-      if (rawTs > 0) tsMap.set(quote.id, rawTs);
-      if (quote.mappingMismatch) mismatchCount += 1;
+    mismatchCount += r1.mismatchCount;
+  }
+
+  const remainingForEm2 = EM_TARGET_DEFS.filter((d) => !quoteMap.has(d.id));
+  if (remainingForEm2.length > 0) {
+    const r2 = await tryEastmoneyBatchOnNode(
+      'em-push2',
+      remainingForEm2,
+      ts,
+      config?.proxyBaseUrl,
+      quoteMap,
+      tsMap,
+      debugLogs
+    );
+    mismatchCount += r2.mismatchCount;
+  }
+
+  // --- 3. Merge with in-memory + localStorage persistent cache ---
+  const persistedCache = loadCachedMarketQuotes();
+  const prevQuoteMap = new Map<CoreIndexId, CoreIndexQuote>(persistedCache);
+  for (const q of current.indices || []) {
+    if (q && q.source !== 'unavailable' && q.price > 0) {
+      prevQuoteMap.set(q.id, q);
     }
   }
 
-  const prevQuoteMap = new Map<CoreIndexId, CoreIndexQuote>(
-    (current.indices || []).map((q) => [q.id, q])
-  );
-
   const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS.map((def) => {
     const fresh = quoteMap.get(def.id);
-    if (fresh && fresh.source === 'eastmoney' && !fresh.error) {
+    if (fresh && fresh.source !== 'unavailable' && !fresh.error) {
       return fresh;
     }
-    const errText = fresh?.error || '东财未返回该标的数据';
+    const errText = fresh?.error || '行情节点暂不可用（已启用缓存兜底）';
     const cached = prevQuoteMap.get(def.id);
-    if (cached && cached.source === 'eastmoney' && cached.price > 0 && !fresh?.mappingMismatch) {
+    if (cached && cached.source !== 'unavailable' && cached.price > 0 && !fresh?.mappingMismatch) {
       return {
         ...cached,
         error: errText,
@@ -1224,21 +1618,27 @@ export async function fetchLatestMarketSnapshot(
     return fresh || buildUnavailableQuote(def, errText);
   });
 
+  // Persist all freshly succeeded quotes to localStorage
+  const freshSucceeded = orderedIndices.filter((q) => q.source !== 'unavailable' && !q.error && !q.mappingMismatch && q.price > 0);
+  if (freshSucceeded.length > 0) {
+    saveCachedMarketQuotes(freshSucceeded);
+  }
+
   const succeededDefs = EM_TARGET_DEFS.filter((def) => {
     const q = quoteMap.get(def.id);
-    return Boolean(q && q.source === 'eastmoney' && !q.error);
+    return Boolean(q && q.source !== 'unavailable' && !q.error);
   });
 
-  const hasAnyValidQuote = orderedIndices.some((q) => q.source === 'eastmoney' && q.price > 0);
+  const hasAnyValidQuote = orderedIndices.some((q) => q.source !== 'unavailable' && q.price > 0);
   if (succeededDefs.length === 0 && !hasAnyValidQuote) {
     const sampleErr = orderedIndices.find((q) => q.error)?.error || '未知网络错误';
     throw new MarketFetchError(
-      `东方财富行情全部拉取失败（${transportTag()}）：${sampleErr}`,
+      `全市场行情拉取失败（${transportTag()}）：${sampleErr}`,
       debugLogs
     );
   }
 
-  // --- 3. Dynamic 500-day K-line high via Tencent Finance UTF-8 JSON (low concurrency 2) ---
+  // --- 4. Dynamic 500-day K-line high via Tencent Finance UTF-8 JSON (low concurrency 2) ---
   const klineDefs = succeededDefs.filter((d) => Boolean(TENCENT_KLINE_MAP[d.id]));
   const klineResults = await runBatched(klineDefs, 2, 120, (def) => fetchTencentKlineHigh(def, ts));
 
@@ -1254,13 +1654,13 @@ export async function fetchLatestMarketSnapshot(
       if (idx >= 0) orderedIndices[idx] = { ...quote };
     }
   }
+  saveCachedMarketQuotes(orderedIndices);
 
   const ndx = orderedIndices.find((q) => q.id === 'ndx');
   const fx = orderedIndices.find((q) => q.id === 'usdcnh');
   const failedQuotes = orderedIndices.filter((q) => Boolean(q.error) || q.source === 'unavailable' || Boolean(q.mappingMismatch));
   const failedCount = failedQuotes.length;
 
-  // Compute the TRUE latest timestamp across all succeeded quotes
   let maxTs = 0;
   for (const t of tsMap.values()) {
     if (t > maxTs) maxTs = t;
@@ -1269,30 +1669,30 @@ export async function fetchLatestMarketSnapshot(
   const latestQuoteTime = latestBjt.valid ? latestBjt.hhmm : current.lastUpdated;
 
   const dataSource: MarketSnapshot['dataSource'] =
-    succeededDefs.length === EM_TARGET_DEFS.length ? 'eastmoney' : 'partial';
+    succeededDefs.length === EM_TARGET_DEFS.length ? 'tencent+sina' : 'partial';
 
   const failedNames = failedQuotes.slice(0, 3).map((q) => q.name).join('、');
 
   return {
-    ndxPrice: ndx && ndx.source === 'eastmoney' ? ndx.price : 0,
-    ndxAllTimeHigh: ndx && ndx.source === 'eastmoney' ? ndx.allTimeHigh : 0,
-    ndxChangePct: ndx && ndx.source === 'eastmoney' ? ndx.changePct : 0,
+    ndxPrice: ndx && ndx.source !== 'unavailable' ? ndx.price : 0,
+    ndxAllTimeHigh: ndx && ndx.source !== 'unavailable' ? ndx.allTimeHigh : 0,
+    ndxChangePct: ndx && ndx.source !== 'unavailable' ? ndx.changePct : 0,
     ndxFuturesChangePct: current.ndxFuturesChangePct,
-    usdCnhPrice: fx && fx.source === 'eastmoney' ? fx.price : 0,
-    usdCnhChangePct: fx && fx.source === 'eastmoney' ? fx.changePct : 0,
+    usdCnhPrice: fx && fx.source !== 'unavailable' ? fx.price : 0,
+    usdCnhChangePct: fx && fx.source !== 'unavailable' ? fx.changePct : 0,
     indices: orderedIndices,
     lastUpdated: latestQuoteTime,
     dataSource,
     errorMessage:
       failedCount > 0
-        ? `东财有 ${failedCount} 个标的异常（${failedNames}${failedCount > 3 ? '等' : ''}）${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，点此或卡片重试`
+        ? `有 ${failedCount} 个标的异常（${failedNames}${failedCount > 3 ? '等' : ''}）${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，已展示缓存，点此重试`
         : undefined,
     debugLogs,
   };
 }
 
 const LSJZ_TIMEOUT_MS = 10_000;
-const LSJZ_RETRY_DELAYS_MS = [250, 600];
+const LSJZ_RETRY_DELAYS_MS = [600, 1500];
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

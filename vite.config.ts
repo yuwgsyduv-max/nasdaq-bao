@@ -12,6 +12,12 @@ const proxyConfig = {
     rewrite: (path: string) => path.replace(/^\/api\/em-push2/, ''),
     headers: { ...sharedHeaders, Referer: 'https://quote.eastmoney.com/' },
   },
+  '/api/em-push2delay': {
+    target: 'https://push2delay.eastmoney.com',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/em-push2delay/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://quote.eastmoney.com/' },
+  },
   '/api/em-push2his': {
     target: 'https://push2his.eastmoney.com',
     changeOrigin: true,
@@ -40,6 +46,12 @@ const proxyConfig = {
     target: 'https://web.ifzq.gtimg.cn',
     changeOrigin: true,
     rewrite: (path: string) => path.replace(/^\/api\/qq-kline/, ''),
+    headers: { ...sharedHeaders, Referer: 'https://gu.qq.com/' },
+  },
+  '/api/qq-qt': {
+    target: 'https://qt.gtimg.cn',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/qq-qt/, ''),
     headers: { ...sharedHeaders, Referer: 'https://gu.qq.com/' },
   },
   '/api/sina-fx-kline': {
@@ -80,7 +92,7 @@ const buildTimeLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
 export default defineConfig({
   plugins: [react()],
   define: {
-    __APP_VERSION__: JSON.stringify('v22'),
+    __APP_VERSION__: JSON.stringify('v23'),
     __GIT_SHA__: JSON.stringify(readGitShortSha()),
     __BUILD_TIME__: JSON.stringify(buildTimeLabel),
   },

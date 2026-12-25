@@ -192,8 +192,25 @@ export function computeHoldingMetrics(
     todayProfitPct = estimatedChangePct;
     currentMarketValue = safeShares * estimatedNav;
   } else {
-    todayProfit = safeShares * (latestNav - yesterdayNav);
-    todayProfitPct = yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
+    // Official DWJZ mode: strictly exclude newly confirmed shares whose targetNavDate === holding.navDate
+    let newlyConfirmedOnNavDate = 0;
+    if (holding.navDate) {
+      for (const t of transactions) {
+        if (
+          t.holdingId === holding.id &&
+          t.status === 'confirmed' &&
+          (t.type === 'buy' || t.type === 'dca') &&
+          (t.targetNavDate || t.date) === holding.navDate &&
+          Number.isFinite(t.shares) &&
+          t.shares > 0
+        ) {
+          newlyConfirmedOnNavDate += t.shares;
+        }
+      }
+    }
+    const profitEligibleShares = Math.max(0, safeShares - newlyConfirmedOnNavDate);
+    todayProfit = profitEligibleShares * (latestNav - yesterdayNav);
+    todayProfitPct = profitEligibleShares > 0 && yesterdayNav > 0 ? (latestNav - yesterdayNav) / yesterdayNav : 0;
     estimatedNav = latestNav;
     estimatedChangePct = todayProfitPct;
     currentMarketValue = latestMarketValue;
@@ -441,31 +458,31 @@ export function calculateTopUpProjection(params: {
   const safeNav = Math.max(0.0001, currentNav);
   const safeShares = Math.max(0, currentShares);
   const safeOldCost = safeShares * Math.max(0, currentAvgCost);
-  const effectiveNavRatio = 1 - Math.min(0.1, Math.max(0, feeRate));
+  const safeFeeRate = Math.min(0.1, Math.max(0, Number.isFinite(feeRate) ? feeRate : 0));
+  const effectiveUnitPrice = safeNav * (1 + safeFeeRate);
 
   if (typeof params.targetAvgCost === 'number' && params.targetAvgCost > 0) {
     const target = params.targetAvgCost;
-    // Can only dilute toward safeNav (when target is between safeNav and currentAvgCost)
-    const denom = target * effectiveNavRatio - safeNav;
+    // Outer-fee reachability guard: must have effectiveUnitPrice < target < currentAvgCost
     if (
-      (currentAvgCost > safeNav && target <= safeNav) ||
-      (currentAvgCost < safeNav && target >= safeNav) ||
-      Math.abs(denom) < 1e-6
+      safeShares <= 0 ||
+      currentAvgCost <= effectiveUnitPrice ||
+      target <= effectiveUnitPrice ||
+      target >= currentAvgCost
     ) {
       return null;
     }
-    const numerator = safeShares * (safeNav - (currentAvgCost * safeNav) / (target || 1));
-    // Solve: (oldCost + A) / (oldShares + A * eff / nav) = target
-    // oldCost + A = target * oldShares + A * target * eff / nav
-    // A * (1 - target * eff / nav) = target * oldShares - oldCost
-    const factor = 1 - (target * effectiveNavRatio) / safeNav;
-    const rhs = target * safeShares - safeOldCost;
-    if (Math.abs(factor) < 1e-8) return null;
+    // Outer-fee equation:
+    // (oldCost + A) / (oldShares + A / ((1 + feeRate) * nav)) = target
+    // A * (target / ((1 + feeRate) * nav) - 1) = oldCost - target * oldShares
+    const factor = target / ((1 + safeFeeRate) * safeNav) - 1;
+    const rhs = safeOldCost - target * safeShares;
+    if (factor <= 1e-8 || rhs <= 0) return null;
     const requiredAmount = rhs / factor;
-    if (!Number.isFinite(requiredAmount) || requiredAmount <= 0 || Number.isNaN(numerator)) {
+    if (!Number.isFinite(requiredAmount) || requiredAmount <= 0) {
       return null;
     }
-    const addedShares = (requiredAmount * effectiveNavRatio) / safeNav;
+    const addedShares = requiredAmount / ((1 + safeFeeRate) * safeNav);
     const newShares = safeShares + addedShares;
     const newCostBasis = safeOldCost + requiredAmount;
     const newAvgCost = newCostBasis / newShares;
@@ -480,7 +497,7 @@ export function calculateTopUpProjection(params: {
   }
 
   const addAmount = Math.max(0, params.addAmount ?? 0);
-  const addedShares = (addAmount * effectiveNavRatio) / safeNav;
+  const addedShares = addAmount / ((1 + safeFeeRate) * safeNav);
   const newShares = safeShares + addedShares;
   const newCostBasis = safeOldCost + addAmount;
   const newAvgCost = newShares > 0 ? newCostBasis / newShares : 0;
@@ -501,8 +518,8 @@ export function calculateTopUpProjection(params: {
  */
 export function calculateBreakEvenGain(lossPctAbs: number): number | null {
   if (!Number.isFinite(lossPctAbs) || lossPctAbs <= 0) return 0;
-  if (lossPctAbs >= 99.9) return null;
   const loss = lossPctAbs / 100;
+  if (loss >= 1 || lossPctAbs >= 99.9) return null;
   return (loss / (1 - loss)) * 100;
 }
 
@@ -582,10 +599,10 @@ export function calculateModifiedDietz(params: {
   startDate: string;
   endDate: string;
   cashFlows: ModifiedDietzCashFlow[];
-}): number {
+}): number | null {
   const start = parseLocalDate(params.startDate);
   const end = parseLocalDate(params.endDate);
-  if (!start || !end) return 0;
+  if (!start || !end) return null;
   const totalDays = Math.max(1, (end.getTime() - start.getTime()) / 86400000);
 
   let weightedFlows = 0;
@@ -599,7 +616,7 @@ export function calculateModifiedDietz(params: {
   }
 
   const denominator = params.startValue + weightedFlows;
-  if (!Number.isFinite(denominator) || denominator <= 1e-6) return 0;
+  if (!Number.isFinite(denominator) || denominator <= 0.01) return null;
   return params.periodProfit / denominator;
 }
 

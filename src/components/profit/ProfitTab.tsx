@@ -345,9 +345,9 @@ export const ProfitTab: React.FC = () => {
                     </div>
                     <div
                       className="text-[9.5px] font-bold tabular mt-0.5 leading-none"
-                      style={getTrendStyle(monthStats.monthReturnPct)}
+                      style={monthStats.monthReturnPct !== null ? getTrendStyle(monthStats.monthReturnPct) : undefined}
                     >
-                      {formatPercent(monthStats.monthReturnPct)}
+                      {monthStats.monthReturnPct !== null ? formatPercent(monthStats.monthReturnPct) : '--'}
                     </div>
                   </div>
                   <div className="rounded-[18px] bg-[#F4F4F2] px-2 py-2 text-center flex flex-col justify-center">
@@ -690,7 +690,7 @@ export const ProfitTab: React.FC = () => {
         onClose={() => setReportOpen(false)}
         monthLabel={monthLabel}
         monthProfit={monthStats.totalProfit}
-        monthReturnPct={monthStats.monthReturnPct}
+        monthReturnPct={monthStats.monthReturnPct ?? 0}
         benchmarkPct={monthStats.benchmarkPct}
         winRatePct={monthStats.winRatePct}
         positiveDays={monthStats.positiveDays}
