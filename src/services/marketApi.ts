@@ -100,10 +100,12 @@ async function httpGetText(
   const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
 
   if (isNativeApp()) {
+    const isEastmoney = /eastmoney\.com/i.test(url);
     const res = await CapacitorHttp.get({
       url,
       headers: {
         'User-Agent': CHROME_UA,
+        ...(isEastmoney ? { Connection: 'close', 'Accept-Encoding': 'identity' } : {}),
         ...(options.headers || {}),
       },
       connectTimeout: timeoutMs,
@@ -164,6 +166,9 @@ function getEndpointUrl(
   proxyBaseUrl?: string
 ): { url: string; headers: Record<string, string> } {
   const native = isNativeApp();
+  const emNativeHeaders: Record<string, string> = native
+    ? { Connection: 'close', 'Accept-Encoding': 'identity' }
+    : {};
   if (kind === 'em-push2') {
     const base = native
       ? 'https://push2.eastmoney.com'
@@ -174,7 +179,7 @@ function getEndpointUrl(
       url: `${base}${path}`,
       headers: {
         Referer: 'https://quote.eastmoney.com/',
-        ...(native ? { Connection: 'close' } : {}),
+        ...emNativeHeaders,
       },
     };
   }
@@ -184,21 +189,39 @@ function getEndpointUrl(
       url: `${base}${path}`,
       headers: {
         Referer: 'https://quote.eastmoney.com/',
-        ...(native ? { Connection: 'close' } : {}),
+        ...emNativeHeaders,
       },
     };
   }
   if (kind === 'em-fund') {
     const base = native ? 'https://api.fund.eastmoney.com' : '/api/em-fund';
-    return { url: `${base}${path}`, headers: { Referer: 'https://fundf10.eastmoney.com/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://fundf10.eastmoney.com/',
+        ...emNativeHeaders,
+      },
+    };
   }
   if (kind === 'em-cdn') {
     const base = native ? 'https://fund.eastmoney.com' : '/api/em-cdn';
-    return { url: `${base}${path}`, headers: { Referer: 'https://fund.eastmoney.com/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://fund.eastmoney.com/',
+        ...emNativeHeaders,
+      },
+    };
   }
   if (kind === 'em-search') {
     const base = native ? 'https://fundsuggest.eastmoney.com' : '/api/em-search';
-    return { url: `${base}${path}`, headers: { Referer: 'https://fund.eastmoney.com/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://fund.eastmoney.com/',
+        ...emNativeHeaders,
+      },
+    };
   }
   if (kind === 'qq-kline') {
     const base = native ? 'https://web.ifzq.gtimg.cn' : '/api/qq-kline';
@@ -535,14 +558,18 @@ async function httpGetTextWithRetry(
     timeoutMs?: number;
   },
   maxRetries = 2,
-  retryDelayMs = 400
+  retryDelayMs: number | number[] = [250, 600]
 ): Promise<{ res: HttpGetResult; attempts: number }> {
   let lastErr: unknown;
   let lastRes: HttpGetResult | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const attemptUrl =
+      attempt === 0
+        ? url
+        : `${url}${url.includes('?') ? '&' : '?'}_rt=${attempt}_${Date.now()}`;
     try {
-      const res = await httpGetText(url, options);
+      const res = await httpGetText(attemptUrl, options);
       if (res.ok) {
         return { res, attempts: attempt + 1 };
       }
@@ -551,7 +578,10 @@ async function httpGetTextWithRetry(
       lastErr = err;
     }
     if (attempt < maxRetries) {
-      await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs));
+      const delay = Array.isArray(retryDelayMs)
+        ? retryDelayMs[Math.min(attempt, retryDelayMs.length - 1)] ?? 400
+        : retryDelayMs;
+      await new Promise((resolve) => window.setTimeout(resolve, delay));
     }
   }
 
@@ -680,6 +710,15 @@ export function parseEastmoneyBatchSnapshot(
   return { quotes, timestamps, mismatchCount, rowCount: rows.length };
 }
 
+function pickValidUnixTs(...candidates: Array<unknown>): number {
+  for (const c of candidates) {
+    if (c === undefined || c === null || c === '-' || c === '') continue;
+    const n = Number(c);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
 async function fetchEastmoneyStockSnapshot(
   def: EastmoneyTargetDef,
   ts: number,
@@ -694,9 +733,9 @@ async function fetchEastmoneyStockSnapshot(
   try {
     const { res, attempts } = await httpGetTextWithRetry(
       ep.url,
-      { headers: ep.headers, timeoutMs: 6500 },
+      { headers: ep.headers, timeoutMs: 7000 },
       2,
-      400
+      [250, 600]
     );
     if (!res.ok) {
       const reason = `HTTP ${res.status} (尝试${attempts}次)`;
@@ -807,8 +846,8 @@ async function fetchEastmoneyStockSnapshot(
     const changePct = isPreMarketZero ? 0 : verifiedChangePct(price, prevClose);
     const reportedPct = Number(d.f170);
 
-    // Compatible timestamp read: stock/get uses f86, ulist.np/get uses f124 (both Unix seconds)
-    const rawTs = Number(d.f124 ?? d.f86 ?? 0);
+    // Compatible timestamp read: stock/get returns f86 (while f124 may be '-'), ulist.np/get returns f124
+    const rawTs = pickValidUnixTs(d.f86, d.f124);
     const bjt = formatBeijingFromF124(rawTs);
     const session = isPreMarketZero
       ? { isTrading: false, statusLabel: '未开盘' }
@@ -1099,7 +1138,7 @@ export async function fetchLatestMarketSnapshot(
       batchEp.url,
       { headers: batchEp.headers, timeoutMs: 7000 },
       2,
-      400
+      [250, 600]
     );
     if (res.ok) {
       const parsed = parseEastmoneyBatchSnapshot(res.text, EM_TARGET_DEFS);
@@ -1164,15 +1203,33 @@ export async function fetchLatestMarketSnapshot(
     }
   }
 
-  const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS.map(
-    (def) => quoteMap.get(def.id) || buildUnavailableQuote(def, '东财未返回该标的数据')
+  const prevQuoteMap = new Map<CoreIndexId, CoreIndexQuote>(
+    (current.indices || []).map((q) => [q.id, q])
   );
+
+  const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS.map((def) => {
+    const fresh = quoteMap.get(def.id);
+    if (fresh && fresh.source === 'eastmoney' && !fresh.error) {
+      return fresh;
+    }
+    const errText = fresh?.error || '东财未返回该标的数据';
+    const cached = prevQuoteMap.get(def.id);
+    if (cached && cached.source === 'eastmoney' && cached.price > 0 && !fresh?.mappingMismatch) {
+      return {
+        ...cached,
+        error: errText,
+      };
+    }
+    return fresh || buildUnavailableQuote(def, errText);
+  });
+
   const succeededDefs = EM_TARGET_DEFS.filter((def) => {
     const q = quoteMap.get(def.id);
     return Boolean(q && q.source === 'eastmoney' && !q.error);
   });
 
-  if (succeededDefs.length === 0) {
+  const hasAnyValidQuote = orderedIndices.some((q) => q.source === 'eastmoney' && q.price > 0);
+  if (succeededDefs.length === 0 && !hasAnyValidQuote) {
     const sampleErr = orderedIndices.find((q) => q.error)?.error || '未知网络错误';
     throw new MarketFetchError(
       `东方财富行情全部拉取失败（${transportTag()}）：${sampleErr}`,
@@ -1192,12 +1249,15 @@ export async function fetchLatestMarketSnapshot(
       quote.allTimeHigh = Math.max(kr.info.high, quote.price);
       quote.highDate = kr.info.highDate;
       quote.highSource = kr.info.highSource;
+      const idx = orderedIndices.findIndex((o) => o.id === kr.id);
+      if (idx >= 0) orderedIndices[idx] = { ...quote };
     }
   }
 
-  const ndx = quoteMap.get('ndx');
-  const fx = quoteMap.get('usdcnh');
-  const failedCount = EM_TARGET_DEFS.length - succeededDefs.length;
+  const ndx = orderedIndices.find((q) => q.id === 'ndx');
+  const fx = orderedIndices.find((q) => q.id === 'usdcnh');
+  const failedQuotes = orderedIndices.filter((q) => Boolean(q.error) || q.source === 'unavailable' || Boolean(q.mappingMismatch));
+  const failedCount = failedQuotes.length;
 
   // Compute the TRUE latest timestamp across all succeeded quotes
   let maxTs = 0;
@@ -1209,6 +1269,8 @@ export async function fetchLatestMarketSnapshot(
 
   const dataSource: MarketSnapshot['dataSource'] =
     succeededDefs.length === EM_TARGET_DEFS.length ? 'eastmoney' : 'partial';
+
+  const failedNames = failedQuotes.slice(0, 3).map((q) => q.name).join('、');
 
   return {
     ndxPrice: ndx && ndx.source === 'eastmoney' ? ndx.price : 0,
@@ -1222,14 +1284,14 @@ export async function fetchLatestMarketSnapshot(
     dataSource,
     errorMessage:
       failedCount > 0
-        ? `东财有 ${failedCount} 个标的异常${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，已在对应卡片标注，点击重试`
+        ? `东财有 ${failedCount} 个标的异常（${failedNames}${failedCount > 3 ? '等' : ''}）${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，点此或卡片重试`
         : undefined,
     debugLogs,
   };
 }
 
 const LSJZ_TIMEOUT_MS = 10_000;
-const LSJZ_RETRY_DELAYS_MS = [600, 1500];
+const LSJZ_RETRY_DELAYS_MS = [250, 600];
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

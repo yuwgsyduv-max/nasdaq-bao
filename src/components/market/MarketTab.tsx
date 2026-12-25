@@ -418,9 +418,10 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
             <div className="grid grid-cols-2 gap-2">
               {visibleIndices.map((idx) => {
                 const isFailed = idx.source === 'unavailable' || Boolean(idx.error) || Boolean(idx.mappingMismatch);
+                const hasCachedQuote = idx.source === 'eastmoney' && idx.price > 0 && !idx.mappingMismatch;
                 const isEastmoneyOk = idx.source === 'eastmoney' && !isFailed;
 
-                if (isFailed) {
+                if (isFailed && !hasCachedQuote) {
                   return (
                     <div
                       key={idx.id}
@@ -489,6 +490,18 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
                         {isEastmoneyOk ? (
                           <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#EAF6C9] text-[#1D3B0A] font-semibold">
                             {SOURCE_LABEL[idx.source]}
+                          </span>
+                        ) : isFailed && hasCachedQuote ? (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void refreshValuation();
+                            }}
+                            className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#FCE89C] text-[#5C4406] font-bold"
+                          >
+                            超时·重试
                           </span>
                         ) : (
                           <span className="shrink-0 text-[8.5px] px-1.5 py-[1px] rounded-full bg-[#F4F4F2] text-[#8A8A86] font-semibold">
