@@ -162,7 +162,10 @@ interface FundStoreState {
     date: string;
     note?: string;
   }) => void;
-  backfillProfitCalendar: (calendarDateMode?: 'fsrq' | 'update') => Promise<number>;
+  backfillProfitCalendar: (
+    calendarDateMode?: 'fsrq' | 'update',
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<number>;
   deleteHolding: (holdingId: string) => void;
   confirmPendingTransaction: (txId: string, confirmNav: number, overrideShares?: number) => void;
   resolveNeedsReviewOrder: (txId: string, confirmNav: number, confirmDate?: string, overrideShares?: number) => void;
@@ -1187,22 +1190,39 @@ export const useFundStore = create<FundStoreState>()(
         );
       },
 
-      backfillProfitCalendar: async (calendarDateMode) => {
+      backfillProfitCalendar: async (calendarDateMode, onProgress) => {
         const mode = calendarDateMode || get().settings.calendarDateMode || 'fsrq';
         const holdings = get().holdings.filter((h) => /^\d{6}$/.test(h.fundCode));
         if (holdings.length === 0) return 0;
 
         const uniqueCodes = Array.from(new Set(holdings.map((h) => h.fundCode)));
-        const navHistoryByCode: Record<string, Array<{ date: string; nav: number }>> = {};
+        const navHistoryByCode: Record<string, Array<{ date: string; nav: number }>> = {
+          ...(get().navHistoryByCode || {}),
+        };
 
-        await Promise.allSettled(
-          uniqueCodes.map(async (code) => {
-            const pts = await fetchFundNavHistory(code, 90);
-            if (pts.length >= 2) {
-              navHistoryByCode[code] = pts;
-            }
-          })
-        );
+        let done = 0;
+        const total = uniqueCodes.length;
+        onProgress?.(0, total);
+
+        for (let i = 0; i < uniqueCodes.length; i += 2) {
+          const batch = uniqueCodes.slice(i, i + 2);
+          await Promise.allSettled(
+            batch.map(async (code) => {
+              try {
+                const pts = await fetchFundNavHistory(code, 90);
+                if (pts.length >= 2) {
+                  navHistoryByCode[code] = pts;
+                }
+              } finally {
+                done += 1;
+                onProgress?.(done, total);
+              }
+            })
+          );
+          if (i + 2 < uniqueCodes.length) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
 
         const records = buildDailyProfitCalendar({
           holdings: get().holdings,
@@ -1211,8 +1231,11 @@ export const useFundStore = create<FundStoreState>()(
           calendarDateMode: mode,
         });
 
+        set({
+          navHistoryByCode,
+          ...(records.length > 0 ? { dailyHistory: records } : {}),
+        });
         if (records.length > 0) {
-          set({ dailyHistory: records });
           get().showToast(`已基于官方历史 DWJZ 回填 ${records.length} 个交易日收益日历`);
         }
         return records.length;

@@ -658,41 +658,33 @@ export function buildDailyProfitCalendar(params: {
     const pts = [...rawPts].filter((p) => p.nav > 0).sort((a, b) => a.date.localeCompare(b.date));
     if (pts.length < 2) continue;
 
-    const onlyInitToday =
-      confirmedTxs.length === 0 ||
-      confirmedTxs.every((t) => t.type === 'init' && t.date >= pts[pts.length - 1].date);
-
     for (let i = 1; i < pts.length; i++) {
       const prev = pts[i - 1];
       const curr = pts[i];
       const tDate = curr.date;
 
-      let sharesAtStart = 0;
-      let principalAtStart = 0;
+      // Reconstruct sharesAtStart(tDate) backward from current holding shares:
+      // - `init` represents pre-existing baseline holdings (never subtracted for prior days)
+      // - `buy` / `dca` / `dividend_reinvest` on `tx.date >= tDate` were NOT yet held at start of `tDate` -> subtract
+      // - `sell` on `tx.date >= tDate` WERE still held at start of `tDate` -> add back
+      let sharesAtStart = Math.max(0, h.shares);
+      let principalAtStart = Math.max(0, h.costBasis);
 
-      if (onlyInitToday) {
-        sharesAtStart = h.shares;
-        principalAtStart = h.costBasis;
-      } else {
-        for (const tx of confirmedTxs) {
-          // Strict rule: T-day buys start earning profit from T+1 (tx.date < tDate)!
-          if (tx.date < tDate) {
-            if (tx.type === 'sell') {
-              sharesAtStart -= Math.abs(tx.shares);
-              principalAtStart -= Math.abs(tx.amount);
-            } else if (tx.type === 'dividend_reinvest') {
-              sharesAtStart += Math.abs(tx.shares);
-            } else if (tx.type === 'dividend_cash') {
-              // Cash dividend increases realizedProfit, not shares
-            } else {
-              sharesAtStart += Math.abs(tx.shares);
-              principalAtStart += Math.abs(tx.amount);
-            }
+      for (const tx of confirmedTxs) {
+        if (tx.date >= tDate) {
+          if (tx.type === 'sell') {
+            sharesAtStart += Math.abs(tx.shares);
+            principalAtStart += Math.abs(tx.amount);
+          } else if (tx.type === 'dividend_reinvest') {
+            sharesAtStart -= Math.abs(tx.shares);
+          } else if (tx.type === 'buy' || tx.type === 'dca') {
+            sharesAtStart -= Math.abs(tx.shares);
+            principalAtStart -= Math.abs(tx.amount);
           }
         }
-        sharesAtStart = Math.max(0, sharesAtStart);
-        principalAtStart = Math.max(0, principalAtStart);
       }
+      sharesAtStart = Math.max(0, sharesAtStart);
+      principalAtStart = Math.max(0, principalAtStart);
 
       if (sharesAtStart <= 0.0001) continue;
 
@@ -730,6 +722,7 @@ export function buildDailyProfitCalendar(params: {
     .map(([date, b]) => {
       const prevMv = b.totalMarketValue - b.dailyProfit;
       const dailyReturnPct = prevMv > 0 ? b.dailyProfit / prevMv : 0;
+      b.breakdowns.sort((x, y) => Math.abs(y.profit) - Math.abs(x.profit));
       return {
         date,
         ndxPrice: 0,

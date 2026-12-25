@@ -31,11 +31,13 @@ export function formatSplitCurrency(value: number, hide = false): { intPart: str
 export function formatCompactProfit(value: number, hide = false): string {
   if (hide) return '**';
   if (!Number.isFinite(value)) return '--';
-  const sign = value > 0.004 ? '+' : value < -0.004 ? '-' : '';
   const abs = Math.abs(value);
-  if (abs >= 10000) return `${sign}${(abs / 10000).toFixed(1)}w`;
-  if (abs >= 1000) return `${sign}${Math.round(abs)}`;
-  return `${sign}${abs.toFixed(0)}`;
+  if (abs < 0.005) return '0';
+  const sign = value > 0 ? '+' : '-';
+  if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(1)}k`;
+  if (abs >= 100) return `${sign}${Math.round(abs)}`;
+  if (abs >= 10) return `${sign}${abs.toFixed(1)}`;
+  return `${sign}${abs.toFixed(2)}`;
 }
 
 export function formatPercent(decimalValue: number | null, showSign = true, digits = 2): string {
@@ -88,35 +90,34 @@ export function formatShortTime(date: Date = new Date()): string {
 }
 
 /**
- * 4-step soft tactile pastel heatmap for profit calendar.
+ * 3-tier soft tactile pastel heatmap for profit calendar.
  */
 export function getCalendarHeatStyle(
   profit: number,
   maxAbs: number,
   colorScheme: 'cn' | 'us'
 ): { backgroundColor: string; color: string } {
-  if (!Number.isFinite(profit) || Math.abs(profit) < 0.01) {
+  if (!Number.isFinite(profit) || Math.abs(profit) < 0.005) {
     return { backgroundColor: '#F4F4F2', color: '#8A8A86' };
   }
-  const ratio = Math.abs(profit) / Math.max(120, maxAbs);
-  const tier = ratio > 0.72 ? 3 : ratio > 0.44 ? 2 : ratio > 0.2 ? 1 : 0;
+  const ratio = Math.abs(profit) / Math.max(10, maxAbs);
+  const tier = ratio > 0.65 ? 2 : ratio > 0.3 ? 1 : 0;
 
   if (colorScheme === 'us') {
-    // Avocado green up / Soft coral down
     if (profit > 0) {
-      const bgs = ['#F1F9DA', '#EAF6C9', '#D9F097', '#C7E96E'];
+      const bgs = ['rgba(199, 233, 110, 0.28)', 'rgba(199, 233, 110, 0.56)', 'rgba(199, 233, 110, 0.92)'];
       return { backgroundColor: bgs[tier], color: '#1D3B0A' };
     }
-    const bgs = ['#FDF0F0', '#FCE8E8', '#F8CECE', '#F4B4B4'];
+    const bgs = ['rgba(239, 91, 91, 0.10)', 'rgba(239, 91, 91, 0.20)', 'rgba(239, 91, 91, 0.34)'];
     return { backgroundColor: bgs[tier], color: '#9E2A2B' };
   }
 
-  // Domestic: Soft coral up / Forest green down
+  // Domestic: Soft coral up / Forest green down (3-tier opacity gradient)
   if (profit > 0) {
-    const bgs = ['#FDF0F0', '#FCE8E8', '#F8D0D0', '#F4B7B7'];
+    const bgs = ['rgba(239, 91, 91, 0.10)', 'rgba(239, 91, 91, 0.22)', 'rgba(239, 91, 91, 0.36)'];
     return { backgroundColor: bgs[tier], color: '#9E2A2B' };
   }
-  const bgs = ['#EEF8F2', '#E6F5EC', '#CBEAD7', '#B2E0C3'];
+  const bgs = ['rgba(46, 158, 91, 0.10)', 'rgba(46, 158, 91, 0.22)', 'rgba(46, 158, 91, 0.36)'];
   return { backgroundColor: bgs[tier], color: '#1B683A' };
 }
 

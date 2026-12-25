@@ -49,13 +49,31 @@ export const ProfitTab: React.FC = () => {
     dailyHistory[dailyHistory.length - 1]?.date || null
   );
   const [reportOpen, setReportOpen] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<{ done: number; total: number } | null>(null);
+  const breakdownRef = React.useRef<HTMLElement>(null);
+
+  const runBackfill = React.useCallback(
+    (mode: 'fsrq' | 'update') => {
+      if (holdings.length === 0) return;
+      setBackfilling(true);
+      setSyncProgress({ done: 0, total: new Set(holdings.map((h) => h.fundCode)).size });
+      void backfillProfitCalendar(mode, (done, total) => setSyncProgress({ done, total }))
+        .finally(() => {
+          setBackfilling(false);
+        });
+    },
+    [holdings, backfillProfitCalendar]
+  );
 
   React.useEffect(() => {
-    if (holdings.length > 0 && dailyHistory.length === 0 && !backfilling) {
-      setBackfilling(true);
-      void backfillProfitCalendar(calendarDateMode).finally(() => setBackfilling(false));
+    if (holdings.length === 0 || backfilling) return;
+    const latestRec = dailyHistory[dailyHistory.length - 1];
+    const coveredCount = latestRec?.breakdowns?.length ?? 0;
+    const activeHoldingsCount = holdings.filter((h) => h.shares > 0.0001).length;
+    if (dailyHistory.length === 0 || (activeHoldingsCount > 0 && coveredCount < activeHoldingsCount)) {
+      runBackfill(calendarDateMode);
     }
-  }, [holdings.length, dailyHistory.length, backfillProfitCalendar, calendarDateMode, backfilling]);
+  }, [holdings, dailyHistory, backfilling, calendarDateMode, runBackfill]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, (typeof dailyHistory)[number]>();
@@ -209,7 +227,7 @@ export const ProfitTab: React.FC = () => {
   const goalProgress = Math.min(1, totalInvested / ANNUAL_DCA_GOAL);
 
   return (
-    <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">
+    <div className="pb-[calc(104px+env(safe-area-inset-bottom,0px))] space-y-3.5">
       {/* Dual-tone Header */}
       <header className="px-4 pt-safe flex items-start justify-between gap-2">
         <div>
@@ -257,39 +275,43 @@ export const ProfitTab: React.FC = () => {
             >
               {/* Calendar Soft Card */}
               <section className="soft-card rounded-[28px] p-4">
-                <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
                   <SlidingSegmentedControl
                     value={calendarDateMode}
                     onChange={(mode) => {
                       updateSettings({ calendarDateMode: mode });
-                      setBackfilling(true);
-                      void backfillProfitCalendar(mode).finally(() => setBackfilling(false));
+                      runBackfill(mode);
                     }}
-                    variant="dark"
+                    variant="light"
                     size="sm"
                     fullWidth={false}
                     ariaLabel="收益日历日期口径"
                     options={[
-                      { value: 'fsrq', label: '按净值日(FSRQ)' },
-                      { value: 'update', label: '按更新日(支付宝)' },
+                      { value: 'fsrq', label: '净值日' },
+                      { value: 'update', label: '更新日' },
                     ]}
                   />
 
-                  <button
-                    type="button"
-                    disabled={backfilling || holdings.length === 0}
-                    onClick={() => {
-                      setBackfilling(true);
-                      void backfillProfitCalendar(calendarDateMode).finally(() => setBackfilling(false));
-                    }}
-                    className="shrink-0 px-2.5 py-1 rounded-full bg-[#F4F4F2] text-[#111111] text-[10px] font-bold inline-flex items-center gap-1 disabled:opacity-45"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${backfilling ? 'animate-spin' : ''}`} />
-                    {backfilling ? '回填中...' : '回填历史'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {syncProgress && (
+                      <span className="text-[10px] font-semibold text-[#8A8A86] tabular">
+                        {syncProgress.done}/{syncProgress.total} {backfilling ? '同步中' : '已同步'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={backfilling || holdings.length === 0}
+                      onClick={() => runBackfill(calendarDateMode)}
+                      aria-label="回填历史净值"
+                      title="回填历史净值"
+                      className="w-7 h-7 rounded-full bg-[#F4F4F2] text-[#111111] flex items-center justify-center disabled:opacity-45"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${backfilling ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center justify-between mb-3.5">
+                <div className="flex items-center justify-between mb-3">
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.9 }}
@@ -312,17 +334,23 @@ export const ProfitTab: React.FC = () => {
                 </div>
 
                 {/* Month summary pills */}
-                <div className="grid grid-cols-3 gap-2 mb-3.5">
-                  <div className="rounded-[18px] bg-[#F4F4F2] p-2.5 text-center">
+                <div className="grid grid-cols-3 gap-2 mb-3">
+                  <div className="rounded-[18px] bg-[#F4F4F2] px-2 py-2 text-center">
                     <div className="text-[10px] text-[#8A8A86]">本月盈亏</div>
                     <div
-                      className="text-sm font-extrabold tabular mt-0.5"
+                      className="text-[13px] font-extrabold tabular mt-0.5 leading-tight"
                       style={getTrendStyle(monthStats.totalProfit)}
                     >
-                      {formatCompactProfit(monthStats.totalProfit, settings.hideAmount)}
+                      {formatCurrency(monthStats.totalProfit, settings.hideAmount, true)}
+                    </div>
+                    <div
+                      className="text-[9.5px] font-bold tabular mt-0.5 leading-none"
+                      style={getTrendStyle(monthStats.monthReturnPct)}
+                    >
+                      {formatPercent(monthStats.monthReturnPct)}
                     </div>
                   </div>
-                  <div className="rounded-[18px] bg-[#F4F4F2] p-2.5 text-center">
+                  <div className="rounded-[18px] bg-[#F4F4F2] px-2 py-2 text-center flex flex-col justify-center">
                     <div className="text-[10px] text-[#8A8A86]">盈亏天数</div>
                     <div className="text-xs font-extrabold text-[#111111] tabular mt-1">
                       <span style={{ color: 'var(--color-up)' }}>{monthStats.positiveDays}</span>
@@ -330,7 +358,7 @@ export const ProfitTab: React.FC = () => {
                       <span style={{ color: 'var(--color-down)' }}>{monthStats.negativeDays}</span>
                     </div>
                   </div>
-                  <div className="rounded-[18px] bg-[#111111] text-white p-2.5 text-center">
+                  <div className="rounded-[18px] bg-[#111111] text-white px-2 py-2 text-center flex flex-col justify-center">
                     <div className="text-[10px] text-white/55">月度胜率</div>
                     <div className="text-sm font-extrabold text-[#C7E96E] tabular mt-0.5">
                       {monthStats.winRatePct.toFixed(0)}%
@@ -346,7 +374,7 @@ export const ProfitTab: React.FC = () => {
                   ))}
                 </div>
 
-                {/* 4-tier soft pastel cells with 4px obsidian dot on DCA days */}
+                {/* 3-tier soft pastel cells with top-right DCA dot */}
                 <div className="grid grid-cols-7 gap-1.5">
                   {calendarCells.map((cell, idx) => {
                     if (!cell.day || !cell.dateStr) {
@@ -364,8 +392,13 @@ export const ProfitTab: React.FC = () => {
                         key={cell.dateStr}
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        onClick={() => setSelectedDate(cell.dateStr)}
-                        className={`relative h-[46px] rounded-[13px] flex flex-col items-center justify-center tabular transition-shadow ${
+                        onClick={() => {
+                          setSelectedDate(cell.dateStr);
+                          window.setTimeout(() => {
+                            breakdownRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                          }, 80);
+                        }}
+                        className={`relative h-[46px] rounded-[13px] pt-0.5 px-0.5 flex flex-col items-center justify-center tabular transition-shadow ${
                           isSelected ? 'ring-2 ring-[#111111] ring-offset-1 ring-offset-white' : ''
                         }`}
                         style={{
@@ -375,12 +408,12 @@ export const ProfitTab: React.FC = () => {
                       >
                         <span className="text-[11px] font-bold leading-none">{cell.day}</span>
                         {rec && (
-                          <span className="text-[9.5px] font-bold mt-1 leading-none">
+                          <span className="text-[9px] font-bold mt-1 leading-none tracking-tight">
                             {formatCompactProfit(rec.dailyProfit, settings.hideAmount)}
                           </span>
                         )}
                         {hasDca && (
-                          <span className="absolute right-1 bottom-1 w-1 h-1 rounded-full bg-[#111111]" />
+                          <span className="absolute right-1.5 top-1.5 w-1 h-1 rounded-full bg-[#111111]" />
                         )}
                       </motion.button>
                     );
@@ -390,7 +423,7 @@ export const ProfitTab: React.FC = () => {
                 <div className="mt-3 flex items-center justify-between text-[10px] text-[#8A8A86] px-1">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#111111] inline-block" />
-                    右下角黑点表示当日有定投/加仓
+                    右上角黑点表示当日有定投/加仓
                   </span>
                   <span>点击任意日期复盘</span>
                 </div>
@@ -400,6 +433,7 @@ export const ProfitTab: React.FC = () => {
               <AnimatePresence mode="wait">
                 {selectedDate && (
                   <motion.section
+                    ref={breakdownRef}
                     key={selectedDate}
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -424,24 +458,32 @@ export const ProfitTab: React.FC = () => {
                       )}
                     </div>
 
-                    {selectedRecord && (
+                    {selectedRecord && selectedRecord.breakdowns.length > 0 && (
                       <div className="space-y-1.5 pt-2 border-t border-[#EAEAE6]">
+                        <div className="text-[10px] font-semibold text-[#8A8A86]">
+                          当日持仓盈亏明细（{selectedRecord.breakdowns.length}只）
+                        </div>
                         {selectedRecord.breakdowns.map((b) => {
                           const acc = accounts.find((a) => a.id === b.accountId);
                           return (
                             <div
                               key={`${b.holdingId}-${selectedDate}`}
-                              className="flex items-center justify-between text-xs py-0.5"
+                              className="flex items-center justify-between text-xs py-0.5 gap-2"
                             >
-                              <span className="text-[#111111] font-medium truncate pr-2">
+                              <span className="text-[#111111] font-medium truncate">
                                 {b.fundName}
-                                <span className="text-[10px] text-[#8A8A86] ml-1.5">{acc?.name}</span>
+                                {acc?.name && (
+                                  <span className="text-[10px] text-[#8A8A86] ml-1.5">{acc.name}</span>
+                                )}
                               </span>
                               <span
-                                className="tabular font-bold shrink-0"
+                                className="tabular font-bold shrink-0 text-[11px]"
                                 style={getTrendStyle(b.profit)}
                               >
                                 {formatCurrency(b.profit, settings.hideAmount, true)}
+                                <span className="text-[10px] font-semibold opacity-80 ml-1">
+                                  ({formatPercent(b.changePct)})
+                                </span>
                               </span>
                             </div>
                           );
@@ -450,20 +492,23 @@ export const ProfitTab: React.FC = () => {
                     )}
 
                     {selectedDayTxs.length > 0 && (
-                      <div className="pt-2 border-t border-[#EAEAE6] space-y-1">
-                        {selectedDayTxs.map((tx) => (
-                          <div key={tx.id} className="flex items-center justify-between text-[11px]">
-                            <span className="inline-flex items-center gap-1.5 text-[#8A8A86] truncate pr-2">
-                              <span className="px-1.5 py-0.5 rounded-full bg-[#ECECE9] text-[#111111] text-[9.5px] font-bold">
-                                {tx.type === 'sell' ? '减仓' : tx.type === 'dca' ? '定投' : '加仓'}
+                      <div className="pt-2 border-t border-[#EAEAE6] space-y-1.5">
+                        {selectedDayTxs.map((tx) => {
+                          const label = tx.type === 'sell' ? '减仓' : tx.type === 'dca' ? '定投' : '加仓';
+                          return (
+                            <div key={tx.id} className="flex items-center justify-between text-[11px] gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-[#8A8A86] truncate">
+                                <span className="px-2 py-0.5 rounded-full bg-[#ECECE9] text-[#111111] text-[9.5px] font-bold shrink-0">
+                                  {label}
+                                </span>
+                                <span className="truncate">{tx.fundName}</span>
                               </span>
-                              {tx.fundName}
-                            </span>
-                            <span className="tabular font-bold text-[#111111] shrink-0">
-                              {tx.type === 'sell' ? '+' : '-'}¥{formatCurrency(tx.amount, settings.hideAmount)}
-                            </span>
-                          </div>
-                        ))}
+                              <span className="tabular font-bold text-[#111111] shrink-0">
+                                {label} ¥{formatCurrency(tx.amount, settings.hideAmount)}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </motion.section>
