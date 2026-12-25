@@ -633,7 +633,9 @@ export const useFundStore = create<FundStoreState>()(
         const navPromise = get().refreshOfficialNavs({ force: !silent });
 
         try {
-          const next = await fetchLatestMarketSnapshot(get().market);
+          const next = await fetchLatestMarketSnapshot(get().market, {
+            bypassCircuitBreaker: !silent,
+          });
           await navPromise;
           set((s) => ({
             market: next,

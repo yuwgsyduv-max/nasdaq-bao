@@ -174,16 +174,29 @@ export const MarketTab: React.FC<MarketTabProps> = ({ onOpenQuickAction }) => {
 
   const activeHoldingForDrawer = inspectFund ? heldByCode.get(inspectFund.code) || null : null;
 
-  const dataSourceBadge =
-    market.dataSource === 'eastmoney'
-      ? '东方财富实时源'
-      : market.dataSource === 'manual'
-        ? '已手动校准'
-        : market.dataSource === 'error'
-          ? '东财拉取失败'
-          : isRefreshing
-            ? '正在拉取东方财富...'
-            : '东财部分可用';
+  const dataSourceBadge = useMemo(() => {
+    if (isRefreshing) return '正在刷新行情...';
+    if (market.dataSource === 'manual') return '已手动校准';
+    const indices = market.indices || [];
+    const totalCount = indices.length || 11;
+    const liveQuotes = indices.filter(
+      (i) => i.source !== 'unavailable' && !i.error && !i.mappingMismatch && i.price > 0
+    );
+    const okCount = liveQuotes.length;
+    const failCount = totalCount - okCount;
+    if (okCount === 0) return '行情拉取失败';
+
+    const sourceNames: string[] = [];
+    if (liveQuotes.some((q) => q.source === 'tencent')) sourceNames.push('腾讯');
+    if (liveQuotes.some((q) => q.source === 'sina')) sourceNames.push('新浪');
+    if (liveQuotes.some((q) => q.source === 'eastmoney')) sourceNames.push('东财');
+    const sourceLabel = sourceNames.join('+') || '实时源';
+
+    if (failCount === 0) {
+      return `${sourceLabel} · ${okCount}/${totalCount} 正常`;
+    }
+    return `${sourceLabel}正常 · ${failCount}项异常`;
+  }, [isRefreshing, market.dataSource, market.indices]);
 
   return (
     <div className="pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] space-y-4">

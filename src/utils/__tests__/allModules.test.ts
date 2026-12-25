@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   EM_TARGET_DEFS,
   isEastmoneyDomainTripped,
+  parseSinaFxGoldSnapshot,
   parseTencentBatchSnapshot,
   recordEastmoneyDomainFailure,
   resetEastmoneyDomainCircuit,
@@ -64,6 +65,43 @@ assert.equal(recordEastmoneyDomainFailure('push2delay.eastmoney.com', 'timeout',
 assert.equal(isEastmoneyDomainTripped('push2delay.eastmoney.com', 3000), true);
 resetEastmoneyDomainCircuit();
 console.log('MODULE 1 PASS: Tencent batch parser & Eastmoney same-domain circuit breaker');
+
+// Sina FX & Gold parser tests
+const sampleSinaRaw = [
+  'var hq_str_fx_susdcnh="12:03:13,6.681100,6.681700,6.679400,93,6.678700,6.688000,6.678700,6.681100,离岸人民币,0.030000,0.001700,0.001392,,6.995700,6.642700,,2026-12-25";',
+  'var hq_str_hf_XAU="3636.76,3624.210,3636.76,3636.96,3662.64,3606.47,02:45:00,3624.21,3624.00,0,0,0,2026-12-25,伦敦金";',
+  'var hq_str_gds_AU9999="781.30,0,780.95,781.30,788.00,780.10,12:02:09,785.59,785.53,233514,100.00,2427.00,2026-12-25,沪金99";',
+].join('\n');
+
+const sinaParsed = parseSinaFxGoldSnapshot(sampleSinaRaw, EM_TARGET_DEFS);
+assert.equal(sinaParsed.quotes.size, 3, 'Should parse all 3 Sina FX & Gold quotes');
+const fxQ = sinaParsed.quotes.get('usdcnh')!;
+assert.equal(fxQ.source, 'sina');
+assert.equal(fxQ.price, 6.6811);
+assert.equal(fxQ.prevClose, 6.6794);
+assert.ok(Math.abs(fxQ.changePct - (6.6811 - 6.6794) / 6.6794) < 1e-6);
+
+const xauQ = sinaParsed.quotes.get('xau')!;
+assert.equal(xauQ.source, 'sina');
+assert.equal(xauQ.price, 3636.76);
+assert.equal(xauQ.prevClose, 3624.21);
+
+const auQ = sinaParsed.quotes.get('au9999')!;
+assert.equal(auQ.source, 'sina');
+assert.equal(auQ.price, 781.3);
+assert.equal(auQ.prevClose, 785.59);
+
+// Fallback from empty gds_AU9999 to nf_AU0
+const sampleSinaFallbackRaw = [
+  'var hq_str_gds_AU9999="";',
+  'var hq_str_nf_AU0="黄金连续,113000,784.640,787.040,781.260,0.000,781.680,781.920,781.880,0.000,780.500,1,1,157036.000,127314,沪,黄金,2026-12-25,1";',
+].join('\n');
+const sinaFallbackParsed = parseSinaFxGoldSnapshot(sampleSinaFallbackRaw, EM_TARGET_DEFS);
+const auFallbackQ = sinaFallbackParsed.quotes.get('au9999')!;
+assert.equal(auFallbackQ.source, 'sina');
+assert.equal(auFallbackQ.price, 781.88);
+assert.equal(auFallbackQ.prevClose, 780.5);
+console.log('MODULE 1B PASS: Sina FX/Gold primary parser & nf_AU0 fallback');
 
 // ============================================================
 // Module 3: Backward Share Reconstruction & Zero Guard

@@ -7,6 +7,7 @@ import { FUND_PRESETS } from '../utils/fundCatalog';
 
 export interface MarketApiConfig {
   proxyBaseUrl?: string;
+  bypassCircuitBreaker?: boolean;
 }
 
 export interface FundSearchResult {
@@ -244,7 +245,13 @@ function getEndpointUrl(
   }
   if (kind === 'sina') {
     const base = native ? 'https://hq.sinajs.cn' : '/api/sina';
-    return { url: `${base}${path}`, headers: { Referer: 'https://finance.sina.com.cn/' } };
+    return {
+      url: `${base}${path}`,
+      headers: {
+        Referer: 'https://finance.sina.com.cn/',
+        ...(native ? { 'User-Agent': CHROME_UA } : {}),
+      },
+    };
   }
   if (kind === 'sina-fx-kline') {
     const base = native ? 'https://vip.stock.finance.sina.com.cn' : '/api/sina-fx-kline';
@@ -1488,12 +1495,173 @@ export class MarketFetchError extends Error {
   }
 }
 
+export function parseSinaFxGoldSnapshot(
+  rawText: string,
+  defs: EastmoneyTargetDef[]
+): { quotes: Map<CoreIndexId, CoreIndexQuote>; timestamps: Map<CoreIndexId, number>; rowCount: number } {
+  const quotes = new Map<CoreIndexId, CoreIndexQuote>();
+  const timestamps = new Map<CoreIndexId, number>();
+  let rowCount = 0;
+
+  const defById = new Map<CoreIndexId, EastmoneyTargetDef>(defs.map((d) => [d.id, d]));
+  const vars = new Map<string, string>();
+  const regex = /var\s+hq_str_([a-zA-Z0-9_]+)="([^"]*)";/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(rawText)) !== null) {
+    vars.set(match[1], match[2]);
+    if (match[2]) rowCount += 1;
+  }
+
+  const buildQuoteFromSina = (
+    def: EastmoneyTargetDef,
+    price: number,
+    prevClose: number,
+    dateStr: string,
+    timeStr: string,
+    open?: number,
+    high?: number,
+    low?: number
+  ) => {
+    if (!Number.isFinite(prevClose) || prevClose <= 0) return;
+    const isPreMarketZero = !Number.isFinite(price) || price <= 0;
+    const finalPrice = isPreMarketZero ? prevClose : price;
+    const changePct = isPreMarketZero ? 0 : verifiedChangePct(finalPrice, prevClose);
+
+    const normalizedDate = dateStr.trim();
+    const normalizedTime = timeStr.trim();
+    const rawTs =
+      normalizedDate && normalizedTime
+        ? parseAsiaShanghaiToUnixSec(`${normalizedDate} ${normalizedTime}`)
+        : 0;
+    const bjt = formatBeijingFromF124(rawTs);
+    if (bjt.valid && rawTs > 0) {
+      timestamps.set(def.id, rawTs);
+    }
+    const session = isPreMarketZero
+      ? { isTrading: false, statusLabel: '未开盘' }
+      : bjt.valid
+        ? computeSessionStatus(def.kind, bjt.date, bjt.hhmm)
+        : { isTrading: false, statusLabel: '时间缺失' };
+
+    quotes.set(def.id, {
+      id: def.id,
+      symbol: def.symbol,
+      name: def.name,
+      marketType: def.marketType,
+      price: finalPrice,
+      prevClose,
+      open,
+      high,
+      low,
+      allTimeHigh: 0,
+      changePct,
+      quoteTime: bjt.valid ? `${bjt.full} 北京时间` : '',
+      quoteDate: bjt.date,
+      statusLabel: session.statusLabel,
+      isTrading: session.isTrading,
+      source: 'sina',
+      secid: def.secid,
+      officialName: def.name,
+      unit: def.unit,
+      tag: def.tag,
+    });
+  };
+
+  // 1. Offshore RMB: fx_susdcnh
+  const fxDef = defById.get('usdcnh');
+  const fxRaw = vars.get('fx_susdcnh');
+  if (fxDef && fxRaw) {
+    const p = fxRaw.split(',');
+    const price = Number(p[1] || p[8]);
+    const prevClose = Number(p[3]);
+    const timeStr = String(p[0] || '');
+    const dateStr = String(p[17] || '');
+    buildQuoteFromSina(
+      fxDef,
+      price,
+      prevClose,
+      dateStr,
+      timeStr,
+      parsePositiveFloat(p[5]),
+      parsePositiveFloat(p[6]),
+      parsePositiveFloat(p[7])
+    );
+  }
+
+  // 2. London Gold: hf_XAU
+  const xauDef = defById.get('xau');
+  const xauRaw = vars.get('hf_XAU');
+  if (xauDef && xauRaw) {
+    const p = xauRaw.split(',');
+    const price = Number(p[0]);
+    const prevClose = Number(p[7]);
+    const timeStr = String(p[6] || '');
+    const dateStr = String(p[12] || '');
+    buildQuoteFromSina(
+      xauDef,
+      price,
+      prevClose,
+      dateStr,
+      timeStr,
+      parsePositiveFloat(p[8]),
+      parsePositiveFloat(p[4]),
+      parsePositiveFloat(p[5])
+    );
+  }
+
+  // 3. Shanghai Gold: gds_AU9999 (fallback to nf_AU0 if empty)
+  const auDef = defById.get('au9999');
+  const gdsRaw = vars.get('gds_AU9999');
+  if (auDef && gdsRaw) {
+    const p = gdsRaw.split(',');
+    const price = Number(p[0]);
+    const prevClose = Number(p[7]);
+    const timeStr = String(p[6] || '');
+    const dateStr = String(p[12] || '');
+    buildQuoteFromSina(
+      auDef,
+      price,
+      prevClose,
+      dateStr,
+      timeStr,
+      parsePositiveFloat(p[8]),
+      parsePositiveFloat(p[4]),
+      parsePositiveFloat(p[5])
+    );
+  }
+  if (auDef && !quotes.has('au9999')) {
+    const nfRaw = vars.get('nf_AU0');
+    if (nfRaw) {
+      const p = nfRaw.split(',');
+      const price = Number(p[8]);
+      const prevClose = Number(p[10]);
+      const rawT = String(p[1] || '').trim();
+      const timeStr =
+        rawT.length === 6 ? `${rawT.slice(0, 2)}:${rawT.slice(2, 4)}:${rawT.slice(4, 6)}` : rawT;
+      const dateStr = String(p[17] || '');
+      buildQuoteFromSina(
+        auDef,
+        price,
+        prevClose,
+        dateStr,
+        timeStr,
+        parsePositiveFloat(p[2]),
+        parsePositiveFloat(p[3]),
+        parsePositiveFloat(p[4])
+      );
+    }
+  }
+
+  return { quotes, timestamps, rowCount };
+}
+
 /**
- * Hybrid Market Snapshot Fetcher (Module 1):
+ * Hybrid Market Snapshot Fetcher:
  * 1. PRIMARY (8 Core Indices): Tencent Finance `https://qt.gtimg.cn/q=usNDX,usINX,sh000001,sh000300,sz399006,sh000688,hkHSI,hkHSTECH`
- * 2. FX & GOLD (+ any Tencent misses): Eastmoney backup node `push2delay.eastmoney.com` first, then `push2.eastmoney.com`,
- *    with strict per-domain circuit breaker (`Connection: close`, trips immediately on `unexpected end of stream` or 2 consecutive failures).
- * 3. PERSISTENT CACHE: Saves all valid quotes to `localStorage`; on refresh failure, preserves cached quotes with `error` (yellow `缓存·重试` badge).
+ * 2. PRIMARY (FX & Gold): Sina Finance `https://hq.sinajs.cn/list=fx_susdcnh,hf_XAU,gds_AU9999,nf_AU0` (with Referer & User-Agent)
+ * 3. FALLBACK: Eastmoney `push2delay.eastmoney.com` -> `push2.eastmoney.com` ONLY for targets still missing,
+ *    with strict per-domain circuit breaker (bypassed only on manual retry).
+ * 4. PERSISTENT CACHE: Saves all valid quotes to `localStorage`; accurately distinguishes cached fallback vs no-cache failure.
  */
 export async function fetchLatestMarketSnapshot(
   current: MarketSnapshot,
@@ -1504,6 +1672,10 @@ export async function fetchLatestMarketSnapshot(
   const quoteMap = new Map<CoreIndexId, CoreIndexQuote>();
   const tsMap = new Map<CoreIndexId, number>();
   let mismatchCount = 0;
+
+  if (config?.bypassCircuitBreaker) {
+    resetEastmoneyDomainCircuit();
+  }
 
   // --- 1. PRIMARY: Tencent Finance Batch for 8 Core Indices ---
   const tencentDefs = EM_TARGET_DEFS.filter((d) => Boolean(TENCENT_INDEX_CODE_MAP[d.id]));
@@ -1528,7 +1700,7 @@ export async function fetchLatestMarketSnapshot(
         source: `腾讯主源 qt.gtimg.cn (尝试${attempts}次·${transportTag()})`,
         url: qqEp.url,
         status: res.status,
-        rawPreview: res.text.slice(0, 220),
+        rawPreview: res.text.slice(0, 120),
         parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${tencentDefs.length}`,
         ok: okCount > 0,
       };
@@ -1541,8 +1713,8 @@ export async function fetchLatestMarketSnapshot(
         source: `腾讯主源 qt.gtimg.cn (${transportTag()})`,
         url: qqEp.url,
         status: res.status,
-        rawPreview: res.text.slice(0, 200),
-        parsedSummary: `腾讯接口返回 HTTP ${res.status}，将尝试东财备用节点`,
+        rawPreview: res.text.slice(0, 120),
+        parsedSummary: `腾讯接口返回 HTTP ${res.status}，将尝试备用节点`,
         ok: false,
       };
       debugLogs.push(log);
@@ -1557,14 +1729,74 @@ export async function fetchLatestMarketSnapshot(
       url: qqEp.url,
       status: 'ERR',
       rawPreview: reason,
-      parsedSummary: `腾讯主源异常（${reason}），将尝试东财备用节点`,
+      parsedSummary: `腾讯主源异常（${reason}），将尝试备用节点`,
       ok: false,
     };
     debugLogs.push(log);
     logDebug(log);
   }
 
-  // --- 2. FX & GOLD (+ any Tencent misses): Eastmoney push2delay -> push2 with circuit breaker ---
+  // --- 2. PRIMARY (FX & Gold): Sina Finance Batch ---
+  const sinaTargetIds: CoreIndexId[] = ['usdcnh', 'xau', 'au9999'];
+  const sinaDefs = EM_TARGET_DEFS.filter((d) => sinaTargetIds.includes(d.id) && !quoteMap.has(d.id));
+  if (sinaDefs.length > 0) {
+    const sinaEp = getEndpointUrl('sina', `/list=fx_susdcnh,hf_XAU,gds_AU9999,nf_AU0&_=${ts}`, config?.proxyBaseUrl);
+    try {
+      const { res, attempts } = await httpGetTextWithRetry(
+        sinaEp.url,
+        { headers: sinaEp.headers, timeoutMs: 7000, encoding: 'gbk' },
+        1,
+        [300]
+      );
+      if (res.ok) {
+        const parsed = parseSinaFxGoldSnapshot(res.text, sinaDefs);
+        for (const [id, q] of parsed.quotes.entries()) quoteMap.set(id, q);
+        for (const [id, t] of parsed.timestamps.entries()) tsMap.set(id, t);
+        const okCount = parsed.quotes.size;
+        const log: MarketDebugLog = {
+          id: `sina-fx-gold-${ts}`,
+          timestamp: formatShortTime(),
+          source: `新浪主源 hq.sinajs.cn (尝试${attempts}次·${transportTag()})`,
+          url: sinaEp.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 120),
+          parsedSummary: `返回 ${parsed.rowCount} 行，成功 ${okCount}/${sinaDefs.length}（离岸人民币/伦敦金/上海金）`,
+          ok: okCount > 0,
+        };
+        debugLogs.push(log);
+        logDebug(log);
+      } else {
+        const log: MarketDebugLog = {
+          id: `sina-fx-gold-${ts}`,
+          timestamp: formatShortTime(),
+          source: `新浪主源 hq.sinajs.cn (${transportTag()})`,
+          url: sinaEp.url,
+          status: res.status,
+          rawPreview: res.text.slice(0, 120),
+          parsedSummary: `新浪接口返回 HTTP ${res.status}，将尝试东财备用节点`,
+          ok: false,
+        };
+        debugLogs.push(log);
+        logDebug(log);
+      }
+    } catch (err) {
+      const reason = describeError(err);
+      const log: MarketDebugLog = {
+        id: `sina-fx-gold-${ts}`,
+        timestamp: formatShortTime(),
+        source: `新浪主源 hq.sinajs.cn (${transportTag()})`,
+        url: sinaEp.url,
+        status: 'ERR',
+        rawPreview: reason,
+        parsedSummary: `新浪主源异常（${reason}），将尝试东财备用节点`,
+        ok: false,
+      };
+      debugLogs.push(log);
+      logDebug(log);
+    }
+  }
+
+  // --- 3. FALLBACK: Eastmoney push2delay -> push2 ONLY for targets still missing ---
   const remainingForEm1 = EM_TARGET_DEFS.filter((d) => !quoteMap.has(d.id));
   if (remainingForEm1.length > 0) {
     const r1 = await tryEastmoneyBatchOnNode(
@@ -1593,7 +1825,7 @@ export async function fetchLatestMarketSnapshot(
     mismatchCount += r2.mismatchCount;
   }
 
-  // --- 3. Merge with in-memory + localStorage persistent cache ---
+  // --- 4. Merge with in-memory + localStorage persistent cache ---
   const persistedCache = loadCachedMarketQuotes();
   const prevQuoteMap = new Map<CoreIndexId, CoreIndexQuote>(persistedCache);
   for (const q of current.indices || []) {
@@ -1602,20 +1834,24 @@ export async function fetchLatestMarketSnapshot(
     }
   }
 
+  let cachedFallbackCount = 0;
+  let uncachedFailureCount = 0;
+
   const orderedIndices: CoreIndexQuote[] = EM_TARGET_DEFS.map((def) => {
     const fresh = quoteMap.get(def.id);
     if (fresh && fresh.source !== 'unavailable' && !fresh.error) {
       return fresh;
     }
-    const errText = fresh?.error || '行情节点暂不可用（已启用缓存兜底）';
     const cached = prevQuoteMap.get(def.id);
     if (cached && cached.source !== 'unavailable' && cached.price > 0 && !fresh?.mappingMismatch) {
+      cachedFallbackCount += 1;
       return {
         ...cached,
-        error: errText,
+        error: fresh?.error || '行情节点暂不可用，已展示缓存',
       };
     }
-    return fresh || buildUnavailableQuote(def, errText);
+    uncachedFailureCount += 1;
+    return fresh || buildUnavailableQuote(def, '暂无本地缓存，请重试');
   });
 
   // Persist all freshly succeeded quotes to localStorage
@@ -1638,7 +1874,7 @@ export async function fetchLatestMarketSnapshot(
     );
   }
 
-  // --- 4. Dynamic 500-day K-line high via Tencent Finance UTF-8 JSON (low concurrency 2) ---
+  // --- 5. Dynamic 500-day K-line high via Tencent Finance UTF-8 JSON (low concurrency 2) ---
   const klineDefs = succeededDefs.filter((d) => Boolean(TENCENT_KLINE_MAP[d.id]));
   const klineResults = await runBatched(klineDefs, 2, 120, (def) => fetchTencentKlineHigh(def, ts));
 
@@ -1672,6 +1908,12 @@ export async function fetchLatestMarketSnapshot(
     succeededDefs.length === EM_TARGET_DEFS.length ? 'tencent+sina' : 'partial';
 
   const failedNames = failedQuotes.slice(0, 3).map((q) => q.name).join('、');
+  const cacheHint =
+    cachedFallbackCount > 0 && uncachedFailureCount === 0
+      ? '已展示缓存，点此重试'
+      : cachedFallbackCount === 0
+        ? '暂无本地缓存，请重试'
+        : '部分暂无缓存，请重试';
 
   return {
     ndxPrice: ndx && ndx.source !== 'unavailable' ? ndx.price : 0,
@@ -1685,7 +1927,7 @@ export async function fetchLatestMarketSnapshot(
     dataSource,
     errorMessage:
       failedCount > 0
-        ? `有 ${failedCount} 个标的异常（${failedNames}${failedCount > 3 ? '等' : ''}）${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，已展示缓存，点此重试`
+        ? `有 ${failedCount} 个标的异常（${failedNames}${failedCount > 3 ? '等' : ''}）${mismatchCount > 0 ? `（含 ${mismatchCount} 个映射异常）` : ''}，${cacheHint}`
         : undefined,
     debugLogs,
   };
